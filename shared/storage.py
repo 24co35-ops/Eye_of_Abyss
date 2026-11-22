@@ -6,8 +6,14 @@ import io
 import os
 from typing import Optional
 
-import boto3
-from botocore.client import Config
+try:
+    import boto3
+    from botocore.client import Config
+    HAS_BOTO3 = True
+except ImportError:
+    boto3 = None
+    Config = None
+    HAS_BOTO3 = False
 
 try:
     from shared.runtime_config import is_production, validate_secret
@@ -32,6 +38,8 @@ DANGEROUS_EXTENSIONS = {
 
 def _get_client():
     global _client
+    if not HAS_BOTO3:
+        raise RuntimeError("boto3 is not installed; S3 storage unavailable")
     if _client is None:
         _client = boto3.client(
             "s3",

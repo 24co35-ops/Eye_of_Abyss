@@ -75,9 +75,11 @@ def validate_secret(name: str, value: str | None, min_length: int = 16, required
 
     lowered = raw.lower()
     if lowered in _KNOWN_WEAK_SECRETS or "changeme" in lowered or "default" in lowered:
-        raise RuntimeError(
-            f"Secret '{name}' uses a known weak or placeholder default value. Choose a strong, unique secret."
-        )
+        if is_production() or required:
+            raise RuntimeError(
+                f"Secret '{name}' uses a known weak or placeholder default value. Choose a strong, unique secret."
+            )
+        return ""
 
     if len(raw) < min_length:
         raise RuntimeError(
