@@ -12,9 +12,13 @@ from typing import Any, Optional, Sequence
 from uuid import UUID, uuid4
 
 from eoa.core.interfaces import AnalysisError, ModuleInput
+from eoa.core.logging import bind_case_id, get_case_logger
 from eoa.modules import get_module, list_available_modules
+from eoa.orchestrator import AsyncTaskRunner
 from eoa.storage import SQLStorageBackend, get_storage_backend
 from shared.case_transfer import export_case_package
+
+logger = get_case_logger("eoa.cli")
 
 
 class AnchoredConfigError(ValueError):
@@ -118,6 +122,16 @@ def _build_module_input(args: argparse.Namespace, case_id: UUID) -> ModuleInput:
     )
 
 
+def _parse_module_timeouts(raw_items: Optional[list[str]]) -> dict[str, float]:
+    parsed: dict[str, float] = {}
+    for item in raw_items or []:
+        if "=" not in item:
+            continue
+        mod, val = item.split("=", 1)
+        parsed[mod.strip().lower()] = float(val.strip())
+    return parsed
+
+
 async def _run_analyze(args: argparse.Namespace) -> int:
     mode: str = args.mode
     if mode == "anchored":
@@ -143,45 +157,37 @@ async def _run_analyze(args: argparse.Namespace) -> int:
     case_uuid = UUID(args.case_id) if args.case_id else uuid4()
     module_input = _build_module_input(args, case_uuid)
     backend: SQLStorageBackend = get_storage_backend(db_url=getattr(args, "db_url", None))
+    runner = AsyncTaskRunner(
+        default_timeout=getattr(args, "timeout", 30.0),
+        module_timeouts=_parse_module_timeouts(getattr(args, "module_timeout", None)),
+    )
 
     try:
-        existing_case = await backend.get_case(case_uuid)
-        if existing_case is None:
-            await backend.create_case(
-                case_id=case_uuid,
-                created_by=module_input.officer_id,
-                complainant_type="cli_investigation",
-                modules_assigned=modules_to_run,
+        with bind_case_id(case_uuid):
+            orch = await runner.run(
+                modules_to_run,
+                module_input,
+                backend=backend,
                 mode=mode,
+                idempotency_prefix=getattr(args, "idempotency_key", None),
             )
 
-        results: list[dict[str, Any]] = []
-        failures: list[dict[str, str]] = []
+            results: list[dict[str, Any]] = []
+            failures: list[dict[str, Any]] = []
 
-        for mod_id in modules_to_run:
-            mod = get_module(mod_id)
-            try:
-                ev = await mod.analyze(module_input)
-                idem = (
-                    f"{args.idempotency_key}:{mod_id}"
-                    if getattr(args, "idempotency_key", None)
-                    else None
-                )
-                persisted, dedup = await backend.submit_evidence(
-                    ev,
-                    idempotency_key=idem,
-                    auto_create_case=False,
-                    mode=mode,
-                )
+            for outcome in orch.succeeded:
+                persisted = outcome.evidence
+                assert persisted is not None
                 entry: dict[str, Any] = {
-                    "module_id": mod_id,
+                    "module_id": outcome.module_id,
                     "evidence_id": str(persisted.evidence_id),
                     "verdict_code": persisted.verdict_code,
                     "verdict": persisted.verdict,
                     "confidence": persisted.confidence,
                     "confidence_tier": persisted.confidence_tier,
                     "hash_sha256": persisted.hash_sha256,
-                    "deduplicated": dedup,
+                    "duration_ms": outcome.duration_ms,
+                    "deduplicated": outcome.deduplicated,
                 }
                 if mode == "anchored" and anchor_cfg is not None:
                     from services.case_engine.anchoring.anchor import anchor_evidence
@@ -200,42 +206,59 @@ async def _run_analyze(args: argparse.Namespace) -> int:
                     entry["tx_hash"] = anchor_res["tx_hash"]
                     entry["ipfs_cid"] = anchor_res.get("ipfs_cid")
                 results.append(entry)
-            except AnalysisError as exc:
-                failures.append({"module_id": mod_id, "error": str(exc)})
 
-        anchoring_status = (
-            "skipped (local mode — blockchain anchoring and IPFS pinning disabled)"
-            if mode == "local"
-            else f"anchored on {anchor_cfg['network']}"  # type: ignore[index]
-        )
-
-        output = {
-            "case_id": str(case_uuid),
-            "mode": mode,
-            "anchoring": anchoring_status,
-            "results": results,
-            "failures": failures,
-        }
-
-        if args.json:
-            print(json.dumps(output, indent=2))
-        else:
-            print(f"Case ID   : {case_uuid}")
-            print(f"Mode      : {mode}")
-            print(f"Anchoring : {anchoring_status}")
-            for r in results:
-                dedup_tag = " [idempotent replay]" if r.get("deduplicated") else ""
-                print(
-                    f"  [{r['module_id']}] {r['verdict_code']} ({r['confidence']*100:.1f}% {r['confidence_tier']}){dedup_tag}"
+            for outcome in orch.failed:
+                failures.append(
+                    {
+                        "module_id": outcome.module_id,
+                        "status": outcome.status,
+                        "duration_ms": outcome.duration_ms,
+                        "error": outcome.error or "unknown failure",
+                    }
                 )
-                print(f"    Verdict : {r['verdict']}")
-                print(f"    SHA-256 : {r['hash_sha256']}")
-                if r.get("tx_hash"):
-                    print(f"    TX Hash : {r['tx_hash']} (IPFS: {r.get('ipfs_cid')})")
-            for f in failures:
-                print(f"  [{f['module_id']}] FAILED: {f['error']}", file=sys.stderr)
 
-        return 0 if not failures else 1
+            anchoring_status = (
+                "skipped (local mode — blockchain anchoring and IPFS pinning disabled)"
+                if mode == "local"
+                else f"anchored on {anchor_cfg['network']}"  # type: ignore[index]
+            )
+
+            output = {
+                "case_id": str(case_uuid),
+                "status": orch.status,
+                "incomplete": orch.incomplete,
+                "mode": mode,
+                "anchoring": anchoring_status,
+                "convergence": orch.convergence,
+                "results": results,
+                "failures": failures,
+            }
+
+            if args.json:
+                print(json.dumps(output, indent=2))
+            else:
+                print(f"Case ID   : {case_uuid}")
+                print(f"Status    : {orch.status}{' (INCOMPLETE)' if orch.incomplete else ''}")
+                print(f"Mode      : {mode}")
+                print(f"Anchoring : {anchoring_status}")
+                for r in results:
+                    dedup_tag = " [idempotent replay]" if r.get("deduplicated") else ""
+                    print(
+                        f"  [{r['module_id']}] {r['verdict_code']} ({r['confidence']*100:.1f}% {r['confidence_tier']}) [{r['duration_ms']}ms]{dedup_tag}"
+                    )
+                    print(f"    Verdict : {r['verdict']}")
+                    print(f"    SHA-256 : {r['hash_sha256']}")
+                    if r.get("tx_hash"):
+                        print(f"    TX Hash : {r['tx_hash']} (IPFS: {r.get('ipfs_cid')})")
+                if orch.convergence:
+                    print(f"  [convergence] confidence={orch.convergence.get('convergence_confidence')}")
+                for f in failures:
+                    print(
+                        f"  [{f['module_id']}] {f['status']} ({f['duration_ms']}ms): {f['error']}",
+                        file=sys.stderr,
+                    )
+
+            return 0 if not failures else 1
     finally:
         await backend.close()
 
@@ -407,6 +430,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_an.add_argument("--network", help="Target EVM network for anchored mode")
     p_an.add_argument("--rpc-url", help="Override EVM RPC URL for anchored mode")
+    p_an.add_argument("--timeout", type=float, default=30.0, help="Per-module execution timeout in seconds (default: 30)")
+    p_an.add_argument(
+        "--module-timeout",
+        action="append",
+        help="Override timeout for a single module (e.g. --module-timeout shadowtrace=5)",
+    )
     p_an.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
     # eoa case ...
