@@ -23,7 +23,10 @@ _raw_neo4j_pwd = os.getenv("NEO4J_PASSWORD")
 if is_production():
     NEO4J_PASSWORD = validate_secret("NEO4J_PASSWORD", _raw_neo4j_pwd, min_length=12, required=True)
 else:
-    NEO4J_PASSWORD = validate_secret("NEO4J_PASSWORD", _raw_neo4j_pwd or "eob-dev-neo4j-pass-32-chars-long", min_length=12, required=True)
+    NEO4J_PASSWORD = (
+        validate_secret("NEO4J_PASSWORD", _raw_neo4j_pwd, min_length=12, required=False)
+        or "eob-dev-neo4j-pass-32-chars-long"
+    )
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

@@ -35,6 +35,8 @@ def _get_database_url() -> str:
             url = f"postgresql://{pg_user}:{pg_pwd}@{pg_host}:5432/{pg_db}"
         validate_secret("DATABASE_URL", url, min_length=16, required=True)
         return url
+    if not is_production() and os.getenv("EOA_DEV_SQLITE", "").strip() == "1":
+        return "sqlite+aiosqlite:///test_eob.db"
     if not url:
         if pg_pwd:
             return f"postgresql://eyeofabyss:{pg_pwd}@localhost:5432/eyeofabyss"

@@ -54,12 +54,19 @@ export async function fetchWithAuth(url: string, opts: RequestInit = {}): Promis
 }
 
 export async function login(email: string, password: string): Promise<void> {
-  const res = await fetch(`${CASE_ENGINE}/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password }),
-    credentials: "include",
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${CASE_ENGINE}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password }),
+      credentials: "include",
+    });
+  } catch {
+    throw new Error(
+      `Cannot reach Case Engine API at ${CASE_ENGINE}. Ensure the backend is running (.\\run.ps1 dev-case-engine).`
+    );
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail ?? "Login failed");
@@ -69,12 +76,19 @@ export async function login(email: string, password: string): Promise<void> {
 }
 
 export async function register(email: string, password: string, role = "VIEWER"): Promise<void> {
-  const res = await fetch(`${CASE_ENGINE}/auth/register`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password, role }),
-    credentials: "include",
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${CASE_ENGINE}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password, role }),
+      credentials: "include",
+    });
+  } catch {
+    throw new Error(
+      `Cannot reach Case Engine API at ${CASE_ENGINE}. Ensure the backend is running (.\\run.ps1 dev-case-engine).`
+    );
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail ?? "Registration failed");

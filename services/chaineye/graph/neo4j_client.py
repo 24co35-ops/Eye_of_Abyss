@@ -29,7 +29,10 @@ _raw_neo4j_pass = os.getenv("NEO4J_PASSWORD")
 if is_production():
     NEO4J_PASS = validate_secret("NEO4J_PASSWORD", _raw_neo4j_pass, min_length=12, required=True)
 else:
-    NEO4J_PASS = validate_secret("NEO4J_PASSWORD", _raw_neo4j_pass or "eob-dev-neo4j-pass-32-chars-long", min_length=12, required=True)
+    NEO4J_PASS = (
+        validate_secret("NEO4J_PASSWORD", _raw_neo4j_pass, min_length=12, required=False)
+        or "eob-dev-neo4j-pass-32-chars-long"
+    )
 
 
 class Neo4jGraphClient:

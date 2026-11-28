@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Eye of Abyss — Developer & Operations helper script for Windows PowerShell
 .EXAMPLE
@@ -45,12 +45,28 @@ function Run-PythonService([string]$path, [int]$port) {
         Write-Host "[ERROR] Directory not found: $svcPath" -ForegroundColor Red
         return
     }
+    $venvPython = Join-Path $root ".venv\Scripts\python.exe"
+    $pyExe = if (Test-Path $venvPython) { $venvPython } else { "python" }
+
+    # Auto-enable SQLite dev fallback if local Postgres (:5432) is offline
+    $pgUp = $false
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $iar = $tcp.BeginConnect("127.0.0.1", 5432, $null, $null)
+        if ($iar.AsyncWaitHandle.WaitOne(300, $false) -and $tcp.Connected) { $pgUp = $true }
+        $tcp.Close()
+    } catch {}
+    if (-not $pgUp) {
+        $env:EOA_DEV_SQLITE = "1"
+        Write-Host "[INFO] PostgreSQL not listening on :5432 -> using local SQLite dev DB." -ForegroundColor Yellow
+    }
+
     # ponytail: Push/Pop location prevents mutating developer's shell directory
     Push-Location $svcPath
     try {
         $env:PYTHONPATH = "$root;$root\shared;$svcPath"
-        Write-Host "Starting service at $svcPath on port $port..." -ForegroundColor Cyan
-        uvicorn main:app --reload --port $port
+        Write-Host "Starting service at $svcPath on port $port using $pyExe..." -ForegroundColor Cyan
+        & $pyExe -m uvicorn main:app --host 127.0.0.1 --port $port
     } finally {
         Pop-Location
     }
