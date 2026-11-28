@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 from uuid import UUID, uuid4
 
+from eoa.anchoring import HardenedAnchorClient
 from eoa.core.interfaces import AnalysisError, ModuleInput
 from eoa.core.logging import bind_case_id, get_case_logger
 from eoa.modules import get_module, list_available_modules
@@ -175,6 +176,16 @@ async def _run_analyze(args: argparse.Namespace) -> int:
             results: list[dict[str, Any]] = []
             failures: list[dict[str, Any]] = []
 
+            anchor_client: Optional[HardenedAnchorClient] = None
+            if mode == "anchored" and anchor_cfg is not None:
+                anchor_client = HardenedAnchorClient(
+                    backend=backend,
+                    rpc_url=anchor_cfg["rpc_url"],
+                    private_key=anchor_cfg["private_key"],
+                    contract_address=anchor_cfg["contract_address"],
+                    network=anchor_cfg["network"],
+                )
+
             for outcome in orch.succeeded:
                 persisted = outcome.evidence
                 assert persisted is not None
@@ -189,22 +200,23 @@ async def _run_analyze(args: argparse.Namespace) -> int:
                     "duration_ms": outcome.duration_ms,
                     "deduplicated": outcome.deduplicated,
                 }
-                if mode == "anchored" and anchor_cfg is not None:
-                    from services.case_engine.anchoring.anchor import anchor_evidence
-
-                    anchor_res = await anchor_evidence(
+                if anchor_client is not None:
+                    anchor_out = await anchor_client.anchor_evidence(
                         persisted.model_dump(mode="json"),
-                        rpc_url=anchor_cfg["rpc_url"],
-                        private_key=anchor_cfg["private_key"],
-                        contract_address=anchor_cfg["contract_address"],
                     )
-                    await backend.update_evidence_anchor(
-                        persisted.evidence_id,
-                        tx_hash=anchor_res["tx_hash"],
-                        ipfs_cid=anchor_res.get("ipfs_cid"),
-                    )
-                    entry["tx_hash"] = anchor_res["tx_hash"]
-                    entry["ipfs_cid"] = anchor_res.get("ipfs_cid")
+                    entry["anchor_status"] = anchor_out.status
+                    if anchor_out.tx_hash:
+                        entry["tx_hash"] = anchor_out.tx_hash
+                        entry["ipfs_cid"] = anchor_out.ipfs_cid
+                    if anchor_out.error:
+                        failures.append(
+                            {
+                                "module_id": outcome.module_id,
+                                "status": anchor_out.status,
+                                "duration_ms": outcome.duration_ms,
+                                "error": anchor_out.error,
+                            }
+                        )
                 results.append(entry)
 
             for outcome in orch.failed:
@@ -359,38 +371,77 @@ async def _run_anchor_case(args: argparse.Namespace) -> int:
 
     backend = get_storage_backend(db_url=getattr(args, "db_url", None))
     try:
-        case = await backend.get_case(args.case_id)
+        client = HardenedAnchorClient(
+            backend=backend,
+            rpc_url=anchor_cfg["rpc_url"],
+            private_key=anchor_cfg["private_key"],
+            contract_address=anchor_cfg["contract_address"],
+            network=anchor_cfg["network"],
+            max_retries=getattr(args, "max_retries", 3),
+        )
+
+        if args.target == "retry":
+            try:
+                outcomes = await client.retry_dead_letters(
+                    target_id=getattr(args, "retry_id", None),
+                    retry_all=bool(getattr(args, "all", False) or not getattr(args, "retry_id", None)),
+                )
+            except ValueError as exc:
+                print(f"[ERROR] {exc}", file=sys.stderr)
+                return 2
+
+            serialized = [
+                {
+                    "idempotency_key": o.idempotency_key,
+                    "evidence_id": o.evidence_id,
+                    "case_id": o.case_id,
+                    "status": o.status,
+                    "tx_hash": o.tx_hash,
+                    "error": o.error,
+                }
+                for o in outcomes
+            ]
+            if args.json:
+                print(json.dumps({"retried": serialized}, indent=2))
+            else:
+                if not outcomes:
+                    print("Dead-letter queue is empty; nothing to retry.")
+                for o in outcomes:
+                    detail = f"tx={o.tx_hash}" if o.tx_hash else f"error={o.error}"
+                    print(f"  [{o.status}] {o.idempotency_key} -> {detail}")
+            return 0 if all(o.status == "CONFIRMED" for o in outcomes) else 1
+
+        case = await backend.get_case(args.target)
         if case is None:
-            print(f"[ERROR] Case not found: {args.case_id}", file=sys.stderr)
+            print(f"[ERROR] Case not found: {args.target}", file=sys.stderr)
             return 1
 
-        from services.case_engine.anchoring.anchor import anchor_evidence
-
         anchored: list[dict[str, Any]] = []
+        any_failed = False
         for ev in case.evidence:
-            if ev.chain_anchor:
-                anchored.append({"evidence_id": str(ev.evidence_id), "tx_hash": ev.chain_anchor, "skipped": True})
-                continue
-            res = await anchor_evidence(
-                ev.model_dump(mode="json"),
-                rpc_url=anchor_cfg["rpc_url"],
-                private_key=anchor_cfg["private_key"],
-                contract_address=anchor_cfg["contract_address"],
+            out = await client.anchor_evidence(ev.model_dump(mode="json"))
+            if out.status != "CONFIRMED":
+                any_failed = True
+            anchored.append(
+                {
+                    "evidence_id": str(ev.evidence_id),
+                    "idempotency_key": out.idempotency_key,
+                    "status": out.status,
+                    "tx_hash": out.tx_hash,
+                    "ipfs_cid": out.ipfs_cid,
+                    "deduplicated": out.deduplicated,
+                    "error": out.error,
+                }
             )
-            await backend.update_evidence_anchor(
-                ev.evidence_id,
-                tx_hash=res["tx_hash"],
-                ipfs_cid=res.get("ipfs_cid"),
-            )
-            anchored.append({"evidence_id": str(ev.evidence_id), "tx_hash": res["tx_hash"], "ipfs_cid": res.get("ipfs_cid")})
 
         if args.json:
             print(json.dumps({"case_id": str(case.case_id), "anchored": anchored}, indent=2))
         else:
-            print(f"Anchored {len(anchored)} evidence item(s) for case {case.case_id}")
+            print(f"Processed {len(anchored)} evidence item(s) for case {case.case_id}")
             for item in anchored:
-                print(f"  - {item['evidence_id']} -> tx={item['tx_hash']}")
-        return 0
+                status_note = f"tx={item['tx_hash']}" if item["tx_hash"] else f"DEAD_LETTER ({item['error']})"
+                print(f"  - {item['evidence_id']} [{item['status']}] -> {status_note}")
+        return 1 if any_failed else 0
     finally:
         await backend.close()
 
@@ -455,8 +506,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cexp.add_argument("--output", "-o", help="Output zip path")
 
     # eoa anchor ...
-    p_anc = subparsers.add_parser("anchor", help="Anchor a persisted case onto IPFS + EVM contract")
-    p_anc.add_argument("case_id", help="Case UUID to anchor")
+    p_anc = subparsers.add_parser("anchor", help="Anchor a persisted case or retry dead-letter anchors")
+    p_anc.add_argument("target", help="Case UUID to anchor, or 'retry' to replay dead_letter.jsonl")
+    p_anc.add_argument("--all", action="store_true", help="With 'retry': replay all dead-letter anchors")
+    p_anc.add_argument("--id", dest="retry_id", help="With 'retry': specific idempotency key, evidence_id, or case_id")
+    p_anc.add_argument("--max-retries", type=int, default=3, help="Max EVM RPC attempts per anchor (default: 3)")
     p_anc.add_argument("--mode", choices=["local", "anchored"], default="anchored")
     p_anc.add_argument("--network", help="EVM network name (e.g. polygon, ethereum, arbitrum)")
     p_anc.add_argument("--rpc-url", help="Override EVM RPC URL")

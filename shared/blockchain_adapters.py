@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from abc import ABC, abstractmethod
 from typing import Any, Optional
 from pydantic import BaseModel
@@ -14,6 +15,8 @@ from pydantic import BaseModel
 from shared.logging_config import setup_logger
 
 logger = setup_logger("eob.blockchain")
+_NONCE_LOCK = threading.Lock()
+_LOCAL_NONCES: dict[str, int] = {}
 
 
 class AnchorResult(BaseModel):
@@ -99,7 +102,7 @@ class Web3BlockchainAdapter(BlockchainAdapter):
 
             account = w3.eth.account.from_key(self.private_key)
             
-            # Evidence Registry ABI snippet
+            # Evidence Registry ABI snippet (matches contracts/contracts/EvidenceRegistry.sol)
             abi = [
                 {
                     "inputs": [
@@ -108,7 +111,7 @@ class Web3BlockchainAdapter(BlockchainAdapter):
                         {"name": "moduleId", "type": "string"},
                         {"name": "ipfsCid", "type": "string"},
                     ],
-                    "name": "recordEvidence",
+                    "name": "anchor",
                     "outputs": [],
                     "stateMutability": "nonpayable",
                     "type": "function",
@@ -121,8 +124,12 @@ class Web3BlockchainAdapter(BlockchainAdapter):
             clean_hash = evidence_hash.removeprefix("0x").zfill(64)[:64]
             hash_bytes = bytes.fromhex(clean_hash)
 
-            nonce = w3.eth.get_transaction_count(account.address)
-            tx = contract.functions.recordEvidence(
+            with _NONCE_LOCK:
+                chain_nonce = w3.eth.get_transaction_count(account.address, "pending")
+                nonce = max(chain_nonce, _LOCAL_NONCES.get(account.address.lower(), chain_nonce))
+                _LOCAL_NONCES[account.address.lower()] = nonce + 1
+
+            tx = contract.functions.anchor(
                 hash_bytes,
                 case_id,
                 module_id,
@@ -130,13 +137,14 @@ class Web3BlockchainAdapter(BlockchainAdapter):
             ).build_transaction({
                 "from": account.address,
                 "nonce": nonce,
-                "gas": 150000,
+                "gas": 200000,
                 "maxFeePerGas": w3.to_wei("35", "gwei"),
                 "maxPriorityFeePerGas": w3.to_wei("30", "gwei"),
             })
 
             signed = w3.eth.account.sign_transaction(tx, self.private_key)
-            tx_hash_bytes = w3.eth.send_raw_transaction(signed.rawTransaction)
+            raw_tx = getattr(signed, "raw_transaction", None) or getattr(signed, "rawTransaction")
+            tx_hash_bytes = w3.eth.send_raw_transaction(raw_tx)
             tx_hash_hex = tx_hash_bytes.hex()
             
             receipt = w3.eth.wait_for_transaction_receipt(tx_hash_bytes, timeout=30)
