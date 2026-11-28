@@ -2,7 +2,7 @@
 
 import { useState, FormEvent, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { login } from "@/lib/auth";
+import { login, setToken } from "@/lib/auth";
 
 function LoginForm() {
   const router = useRouter();
@@ -53,7 +53,7 @@ function LoginForm() {
       );
       if (!res.ok) throw new Error((await res.json()).detail ?? "Wallet login failed");
       const { access_token } = await res.json();
-      sessionStorage.setItem("eoa_access_token", access_token);
+      setToken(access_token);
       router.push(from);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Wallet login failed");

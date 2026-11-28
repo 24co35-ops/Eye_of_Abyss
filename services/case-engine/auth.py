@@ -64,7 +64,7 @@ def _set_refresh_cookie(response: Response, token: str) -> None:
         secure=is_production() or os.getenv("COOKIE_SECURE", "0") == "1",
         samesite="strict" if is_production() else "lax",
         max_age=COOKIE_MAX_AGE,
-        path="/auth",
+        path="/",
     )
 
 
@@ -232,7 +232,7 @@ async def logout(response: Response, refresh: str | None = Cookie(default=None, 
             revoke_token(token_data.jti)
         except Exception:
             pass
-    response.delete_cookie(REFRESH_COOKIE, path="/auth")
+    response.delete_cookie(REFRESH_COOKIE, path="/")
     return {"detail": "Logged out"}
 
 

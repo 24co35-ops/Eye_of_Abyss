@@ -10,10 +10,11 @@ export function middleware(req: NextRequest) {
     return NextResponse.next();
   }
 
-  // Check for access token cookie (we also store it in sessionStorage,
-  // but for SSR protection we rely on the presence of the refresh cookie)
+  // For SSR protection, accept either the httpOnly refresh_token cookie from Case Engine
+  // or the frontend session marker cookie set on login/register.
   const refresh = req.cookies.get("refresh_token");
-  if (!refresh) {
+  const sessionMarker = req.cookies.get("eoa_logged_in");
+  if (!refresh && !sessionMarker) {
     const loginUrl = new URL("/login", req.url);
     loginUrl.searchParams.set("from", pathname);
     return NextResponse.redirect(loginUrl);

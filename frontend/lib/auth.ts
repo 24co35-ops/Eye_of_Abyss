@@ -16,10 +16,16 @@ export const getStoredToken = getToken;
 
 export function setToken(token: string): void {
   sessionStorage.setItem(KEY, token);
+  if (typeof document !== "undefined") {
+    document.cookie = "eoa_logged_in=1; path=/; SameSite=Lax";
+  }
 }
 
 export function clearToken(): void {
   sessionStorage.removeItem(KEY);
+  if (typeof document !== "undefined") {
+    document.cookie = "eoa_logged_in=; path=/; max-age=0; SameSite=Lax";
+  }
 }
 
 export function isLoggedIn(): boolean {
