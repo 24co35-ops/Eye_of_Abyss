@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eye-of-abyss"
+version = "0.2.0"
+description = "Eye of Abyss standalone cybercrime forensic CLI and library"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7.0",
+    "sqlalchemy>=2.0.0",
+    "aiosqlite>=0.20.0",
+]
+
+[project.scripts]
+eoa = "eoa.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["eoa*", "shared*"]

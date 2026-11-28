@@ -1,0 +1,467 @@
+"""Standalone CLI entrypoint (`eoa <command>`) for Eye of Abyss."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Optional, Sequence
+from uuid import UUID, uuid4
+
+from eoa.core.interfaces import AnalysisError, ModuleInput
+from eoa.modules import get_module, list_available_modules
+from eoa.storage import SQLStorageBackend, get_storage_backend
+from shared.case_transfer import export_case_package
+
+
+class AnchoredConfigError(ValueError):
+    """Raised when --mode anchored is selected without required RPC/wallet config."""
+
+
+def validate_anchored_config(
+    network: Optional[str] = None,
+    rpc_url: Optional[str] = None,
+    private_key: Optional[str] = None,
+    contract_address: Optional[str] = None,
+) -> dict[str, str]:
+    """Fail fast if --mode anchored is requested without RPC URL, wallet key, and contract address."""
+    net = (network or os.getenv("BLOCKCHAIN_NETWORK", "polygon")).strip().lower()
+
+    rpc_env_candidates = {
+        "polygon": ("POLYGON_RPC_URL", "BLOCKCHAIN_RPC_URL"),
+        "amoy": ("POLYGON_RPC_URL", "BLOCKCHAIN_RPC_URL"),
+        "mumbai": ("POLYGON_RPC_URL", "BLOCKCHAIN_RPC_URL"),
+        "ethereum": ("ETH_RPC_URL", "BLOCKCHAIN_RPC_URL"),
+        "sepolia": ("ETH_RPC_URL", "BLOCKCHAIN_RPC_URL"),
+        "arbitrum": ("ARBITRUM_RPC_URL", "BLOCKCHAIN_RPC_URL"),
+    }.get(net, ("BLOCKCHAIN_RPC_URL", "POLYGON_RPC_URL"))
+
+    resolved_rpc = (rpc_url or "").strip()
+    if not resolved_rpc:
+        for env_name in rpc_env_candidates:
+            val = os.getenv(env_name, "").strip()
+            if val:
+                resolved_rpc = val
+                break
+
+    resolved_pk = (private_key or os.getenv("PRIVATE_KEY", "")).strip()
+    resolved_contract = (contract_address or os.getenv("EVIDENCE_REGISTRY_ADDRESS", "")).strip()
+
+    missing: list[str] = []
+    if not resolved_rpc:
+        missing.append(f"RPC_URL ({' or '.join(rpc_env_candidates)})")
+    if not resolved_pk:
+        missing.append("PRIVATE_KEY (wallet private key)")
+    if not resolved_contract:
+        missing.append("EVIDENCE_REGISTRY_ADDRESS (deployed EvidenceRegistry contract address)")
+
+    if missing:
+        raise AnchoredConfigError(
+            "Anchored mode (--mode anchored) requires valid blockchain configuration before execution. "
+            f"Missing: {', '.join(missing)}. Use '--mode local' to run locally without anchoring."
+        )
+
+    cleaned_pk = resolved_pk.removeprefix("0x")
+    if len(cleaned_pk) != 64:
+        raise AnchoredConfigError(
+            "Anchored mode (--mode anchored) failed fast: PRIVATE_KEY must be a 32-byte (64 hex chars) EVM key."
+        )
+    try:
+        bytes.fromhex(cleaned_pk)
+    except ValueError as exc:
+        raise AnchoredConfigError(
+            "Anchored mode (--mode anchored) failed fast: PRIVATE_KEY contains non-hex characters."
+        ) from exc
+
+    return {
+        "network": net,
+        "rpc_url": resolved_rpc,
+        "private_key": resolved_pk,
+        "contract_address": resolved_contract,
+    }
+
+
+def _select_modules_for_input(args: argparse.Namespace) -> list[str]:
+    selected: list[str] = []
+    if getattr(args, "audio", None):
+        selected.append("voiceguard")
+    if getattr(args, "text", None) or getattr(args, "text_file", None):
+        selected.append("shadowtrace")
+    if getattr(args, "wallet", None) or getattr(args, "tx", None):
+        selected.append("chaineye")
+    return selected
+
+
+def _build_module_input(args: argparse.Namespace, case_id: UUID) -> ModuleInput:
+    text_sample: Optional[str] = getattr(args, "text", None)
+    text_file = getattr(args, "text_file", None)
+    if text_file:
+        text_path = Path(text_file)
+        if not text_path.exists():
+            raise FileNotFoundError(f"Text file not found: {text_file}")
+        text_sample = text_path.read_text(encoding="utf-8")
+
+    return ModuleInput(
+        case_id=case_id,
+        officer_id=getattr(args, "officer", "OFFICER_CLI"),
+        audio_path=getattr(args, "audio", None),
+        voice_model=getattr(args, "voice_model", "ensemble"),
+        text_sample=text_sample,
+        handle=getattr(args, "handle", None),
+        wallet_address=getattr(args, "wallet", None),
+        tx_hash=getattr(args, "tx", None),
+        chain=getattr(args, "chain", "auto"),
+        depth=getattr(args, "depth", 3),
+    )
+
+
+async def _run_analyze(args: argparse.Namespace) -> int:
+    mode: str = args.mode
+    if mode == "anchored":
+        try:
+            anchor_cfg = validate_anchored_config(
+                network=getattr(args, "network", None),
+                rpc_url=getattr(args, "rpc_url", None),
+            )
+        except AnchoredConfigError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
+    else:
+        anchor_cfg = None
+
+    modules_to_run = _select_modules_for_input(args)
+    if not modules_to_run:
+        print(
+            "[ERROR] No forensic inputs provided. Supply at least one of: --audio, --text/--text-file, --wallet, or --tx.",
+            file=sys.stderr,
+        )
+        return 2
+
+    case_uuid = UUID(args.case_id) if args.case_id else uuid4()
+    module_input = _build_module_input(args, case_uuid)
+    backend: SQLStorageBackend = get_storage_backend(db_url=getattr(args, "db_url", None))
+
+    try:
+        existing_case = await backend.get_case(case_uuid)
+        if existing_case is None:
+            await backend.create_case(
+                case_id=case_uuid,
+                created_by=module_input.officer_id,
+                complainant_type="cli_investigation",
+                modules_assigned=modules_to_run,
+                mode=mode,
+            )
+
+        results: list[dict[str, Any]] = []
+        failures: list[dict[str, str]] = []
+
+        for mod_id in modules_to_run:
+            mod = get_module(mod_id)
+            try:
+                ev = await mod.analyze(module_input)
+                idem = (
+                    f"{args.idempotency_key}:{mod_id}"
+                    if getattr(args, "idempotency_key", None)
+                    else None
+                )
+                persisted, dedup = await backend.submit_evidence(
+                    ev,
+                    idempotency_key=idem,
+                    auto_create_case=False,
+                    mode=mode,
+                )
+                entry: dict[str, Any] = {
+                    "module_id": mod_id,
+                    "evidence_id": str(persisted.evidence_id),
+                    "verdict_code": persisted.verdict_code,
+                    "verdict": persisted.verdict,
+                    "confidence": persisted.confidence,
+                    "confidence_tier": persisted.confidence_tier,
+                    "hash_sha256": persisted.hash_sha256,
+                    "deduplicated": dedup,
+                }
+                if mode == "anchored" and anchor_cfg is not None:
+                    from services.case_engine.anchoring.anchor import anchor_evidence
+
+                    anchor_res = await anchor_evidence(
+                        persisted.model_dump(mode="json"),
+                        rpc_url=anchor_cfg["rpc_url"],
+                        private_key=anchor_cfg["private_key"],
+                        contract_address=anchor_cfg["contract_address"],
+                    )
+                    await backend.update_evidence_anchor(
+                        persisted.evidence_id,
+                        tx_hash=anchor_res["tx_hash"],
+                        ipfs_cid=anchor_res.get("ipfs_cid"),
+                    )
+                    entry["tx_hash"] = anchor_res["tx_hash"]
+                    entry["ipfs_cid"] = anchor_res.get("ipfs_cid")
+                results.append(entry)
+            except AnalysisError as exc:
+                failures.append({"module_id": mod_id, "error": str(exc)})
+
+        anchoring_status = (
+            "skipped (local mode — blockchain anchoring and IPFS pinning disabled)"
+            if mode == "local"
+            else f"anchored on {anchor_cfg['network']}"  # type: ignore[index]
+        )
+
+        output = {
+            "case_id": str(case_uuid),
+            "mode": mode,
+            "anchoring": anchoring_status,
+            "results": results,
+            "failures": failures,
+        }
+
+        if args.json:
+            print(json.dumps(output, indent=2))
+        else:
+            print(f"Case ID   : {case_uuid}")
+            print(f"Mode      : {mode}")
+            print(f"Anchoring : {anchoring_status}")
+            for r in results:
+                dedup_tag = " [idempotent replay]" if r.get("deduplicated") else ""
+                print(
+                    f"  [{r['module_id']}] {r['verdict_code']} ({r['confidence']*100:.1f}% {r['confidence_tier']}){dedup_tag}"
+                )
+                print(f"    Verdict : {r['verdict']}")
+                print(f"    SHA-256 : {r['hash_sha256']}")
+                if r.get("tx_hash"):
+                    print(f"    TX Hash : {r['tx_hash']} (IPFS: {r.get('ipfs_cid')})")
+            for f in failures:
+                print(f"  [{f['module_id']}] FAILED: {f['error']}", file=sys.stderr)
+
+        return 0 if not failures else 1
+    finally:
+        await backend.close()
+
+
+async def _run_case_list(args: argparse.Namespace) -> int:
+    backend = get_storage_backend(db_url=getattr(args, "db_url", None))
+    try:
+        cases = await backend.list_cases(limit=args.limit)
+        if args.json:
+            print(
+                json.dumps(
+                    [c.model_dump(mode="json") for c in cases],
+                    indent=2,
+                )
+            )
+        else:
+            if not cases:
+                print("No cases found in local store.")
+                return 0
+            for c in cases:
+                print(
+                    f"{c.case_id} | {c.status:<20} | evidence={len(c.evidence)} | updated={c.updated_at.isoformat()}"
+                )
+        return 0
+    finally:
+        await backend.close()
+
+
+async def _run_case_show(args: argparse.Namespace) -> int:
+    backend = get_storage_backend(db_url=getattr(args, "db_url", None))
+    try:
+        case = await backend.get_case(args.case_id)
+        if case is None:
+            print(f"[ERROR] Case not found: {args.case_id}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(case.model_dump(mode="json"), indent=2))
+        else:
+            print(f"Case ID   : {case.case_id}")
+            print(f"Status    : {case.status}")
+            print(f"Created   : {case.created_at.isoformat()} by {case.created_by}")
+            print(f"Modules   : {', '.join(case.modules_assigned) or 'none'}")
+            print(f"Evidence  : {len(case.evidence)} item(s)")
+            for ev in case.evidence:
+                anchor = ev.chain_anchor or "unanchored (local)"
+                print(
+                    f"  - [{ev.module_id}] {ev.verdict_code} ({ev.confidence*100:.1f}%) sha256={ev.hash_sha256[:18]}... anchor={anchor}"
+                )
+        return 0
+    finally:
+        await backend.close()
+
+
+async def _run_case_export(args: argparse.Namespace) -> int:
+    backend = get_storage_backend(db_url=getattr(args, "db_url", None))
+    try:
+        case = await backend.get_case(args.case_id)
+        if case is None:
+            print(f"[ERROR] Case not found: {args.case_id}", file=sys.stderr)
+            return 1
+        case_dict = {
+            "case_id": str(case.case_id),
+            "status": case.status,
+            "created_at": case.created_at.isoformat(),
+            "updated_at": case.updated_at.isoformat(),
+            "created_by": case.created_by,
+            "complainant_type": case.complainant_type,
+            "reported_loss": case.reported_loss,
+            "modules_assigned": case.modules_assigned,
+            "convergence": case.convergence.model_dump(mode="json") if case.convergence else None,
+            "anchor_tx_hashes": case.anchor_tx_hashes,
+        }
+        ev_list = [e.model_dump(mode="json") for e in case.evidence]
+        zip_bytes = export_case_package(case_dict, ev_list)
+
+        out_path = Path(args.output or f"eob_case_{str(case.case_id)[:8]}.zip")
+        out_path.write_bytes(zip_bytes)
+        print(f"Exported case package to {out_path.resolve()} ({len(zip_bytes)} bytes)")
+        return 0
+    finally:
+        await backend.close()
+
+
+async def _run_anchor_case(args: argparse.Namespace) -> int:
+    mode: str = args.mode
+    if mode == "local":
+        print("Anchoring skipped (local mode — use '--mode anchored' to pin to IPFS and submit EVM tx).")
+        return 0
+
+    try:
+        anchor_cfg = validate_anchored_config(
+            network=getattr(args, "network", None),
+            rpc_url=getattr(args, "rpc_url", None),
+        )
+    except AnchoredConfigError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+
+    backend = get_storage_backend(db_url=getattr(args, "db_url", None))
+    try:
+        case = await backend.get_case(args.case_id)
+        if case is None:
+            print(f"[ERROR] Case not found: {args.case_id}", file=sys.stderr)
+            return 1
+
+        from services.case_engine.anchoring.anchor import anchor_evidence
+
+        anchored: list[dict[str, Any]] = []
+        for ev in case.evidence:
+            if ev.chain_anchor:
+                anchored.append({"evidence_id": str(ev.evidence_id), "tx_hash": ev.chain_anchor, "skipped": True})
+                continue
+            res = await anchor_evidence(
+                ev.model_dump(mode="json"),
+                rpc_url=anchor_cfg["rpc_url"],
+                private_key=anchor_cfg["private_key"],
+                contract_address=anchor_cfg["contract_address"],
+            )
+            await backend.update_evidence_anchor(
+                ev.evidence_id,
+                tx_hash=res["tx_hash"],
+                ipfs_cid=res.get("ipfs_cid"),
+            )
+            anchored.append({"evidence_id": str(ev.evidence_id), "tx_hash": res["tx_hash"], "ipfs_cid": res.get("ipfs_cid")})
+
+        if args.json:
+            print(json.dumps({"case_id": str(case.case_id), "anchored": anchored}, indent=2))
+        else:
+            print(f"Anchored {len(anchored)} evidence item(s) for case {case.case_id}")
+            for item in anchored:
+                print(f"  - {item['evidence_id']} -> tx={item['tx_hash']}")
+        return 0
+    finally:
+        await backend.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="eoa",
+        description="Eye of Abyss — Standalone Multi-Modal Cybercrime Forensic CLI",
+    )
+    parser.add_argument("--db-url", help="Override SQLAlchemy database URL (defaults to ~/.eob/eoa.db)")
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # eoa modules
+    p_mod = subparsers.add_parser("modules", help="List available in-process forensic modules")
+    p_mod.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    # eoa analyze
+    p_an = subparsers.add_parser("analyze", help="Analyze forensic evidence in-process")
+    p_an.add_argument("--audio", help="Path to audio recording (.wav/.mp3/.flac) for VoiceGuard")
+    p_an.add_argument("--voice-model", default="ensemble", choices=["ensemble", "distilwav2vec2", "ecapa_tdnn", "heuristic"])
+    p_an.add_argument("--text", help="Text sample for ShadowTrace stylometry")
+    p_an.add_argument("--text-file", help="Path to text file for ShadowTrace stylometry")
+    p_an.add_argument("--handle", help="Suspect alias/handle metadata")
+    p_an.add_argument("--wallet", help="Cryptocurrency wallet address for ChainEye")
+    p_an.add_argument("--tx", help="Transaction hash for ChainEye")
+    p_an.add_argument("--chain", default="auto", help="Blockchain network (auto, bitcoin, ethereum, polygon)")
+    p_an.add_argument("--depth", type=int, default=3, help="Transaction graph trace depth")
+    p_an.add_argument("--case-id", help="Existing or explicit Case UUID")
+    p_an.add_argument("--officer", default="OFFICER_CLI", help="Submitting officer identifier")
+    p_an.add_argument("--idempotency-key", help="Client idempotency key for deduplicated submissions")
+    p_an.add_argument(
+        "--mode",
+        choices=["local", "anchored"],
+        default="local",
+        help="Execution mode: 'local' skips IPFS/blockchain anchoring; 'anchored' requires RPC + wallet upfront",
+    )
+    p_an.add_argument("--network", help="Target EVM network for anchored mode")
+    p_an.add_argument("--rpc-url", help="Override EVM RPC URL for anchored mode")
+    p_an.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    # eoa case ...
+    p_case = subparsers.add_parser("case", help="Inspect and export persisted investigation cases")
+    case_sub = p_case.add_subparsers(dest="case_action", required=True)
+
+    p_clist = case_sub.add_parser("list", help="List persisted cases")
+    p_clist.add_argument("--limit", type=int, default=50)
+    p_clist.add_argument("--json", action="store_true")
+
+    p_cshow = case_sub.add_parser("show", help="Show case details and evidence")
+    p_cshow.add_argument("case_id", help="Case UUID")
+    p_cshow.add_argument("--json", action="store_true")
+
+    p_cexp = case_sub.add_parser("export", help="Export verifiable case evidence ZIP package")
+    p_cexp.add_argument("case_id", help="Case UUID")
+    p_cexp.add_argument("--output", "-o", help="Output zip path")
+
+    # eoa anchor ...
+    p_anc = subparsers.add_parser("anchor", help="Anchor a persisted case onto IPFS + EVM contract")
+    p_anc.add_argument("case_id", help="Case UUID to anchor")
+    p_anc.add_argument("--mode", choices=["local", "anchored"], default="anchored")
+    p_anc.add_argument("--network", help="EVM network name (e.g. polygon, ethereum, arbitrum)")
+    p_anc.add_argument("--rpc-url", help="Override EVM RPC URL")
+    p_anc.add_argument("--json", action="store_true")
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "modules":
+        mods = [{"module_id": m, "description": get_module(m).description} for m in list_available_modules()]
+        if args.json:
+            print(json.dumps(mods, indent=2))
+        else:
+            for m in mods:
+                print(f"{m['module_id']:<14} - {m['description']}")
+        return 0
+
+    if args.command == "analyze":
+        return asyncio.run(_run_analyze(args))
+
+    if args.command == "case":
+        if args.case_action == "list":
+            return asyncio.run(_run_case_list(args))
+        if args.case_action == "show":
+            return asyncio.run(_run_case_show(args))
+        if args.case_action == "export":
+            return asyncio.run(_run_case_export(args))
+
+    if args.command == "anchor":
+        return asyncio.run(_run_anchor_case(args))
+
+    parser.print_help()
+    return 1
