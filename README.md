@@ -1,61 +1,76 @@
 # Eye of Abyss
 
-Eye of Abyss is a self-hosted cybercrime forensics workstation and command-line toolkit (`eob`). It investigates audio deepfakes, stylometric text attribution, and blockchain transaction graphs, records canonical SHA-256 hashes under versioned serialization (`evidence-v1`), exports verifiable ZIP case bundles and PDFs, and optionally anchors evidence hashes to an EVM `EvidenceRegistry` contract and IPFS.
+**Pilot-ready offline and heuristic cybercrime forensics workstation (`eob` CLI + FastAPI microservices).**
 
-## Provenance and Honesty Contract
+Eye of Abyss investigates audio deepfakes (`voiceguard`), stylometric text attribution (`shadowtrace`), and blockchain transaction graphs (`chaineye`), converges case evidence in `case-engine`, canonicalizes payloads with SHA-256 (`evidence-v1`), exports verifiable ZIP case bundles and PDFs, and optionally anchors hashes to an EVM `EvidenceRegistry` contract and IPFS.
 
-Every `EvidenceObject` returned by an API endpoint or CLI command carries an explicit `provenance` block (`mode`, `provider`, `model_id`, `model_hash`, `canonicalization_version`, `tool_version`) and computes its canonical SHA-256 hash using one function (`eob.core.canonical.canonical_sha256`, re-exported by `shared.canonical`).
+> **Status:** Ready for controlled pilot deployments and offline investigator workstation use. Live ML classification requires signed trained checkpoints; live blockchain anchoring and explorer tracing are gated behind configured credentials (`HTTP 503` / CLI exit `4` when unavailable).
 
-- `live`: Real upstream provider response or verified ML model checkpoint loaded with recorded SHA-256 `model_hash`. Anchoring is labeled verified only after `EvidenceRegistry.verify()` confirms an actual transaction hash from a reachable RPC.
-- `heuristic`: Deterministic rule-based or uncheckpointed screening. In heuristic mode, `confidence` is `null` and `confidence_tier` is `"unknown"`.
-- `simulated`: Offline mock trace data generated only when the caller explicitly passes `allow_simulated=true` (API) or `--simulate` (CLI). Simulated runs never populate `chain_anchor`, `anchor_tx_hashes`, or Neo4j graphs, and trigger a visible `"SIMULATED DATA — NOT EVIDENCE"` banner in exports and the web UI.
+---
 
-If a required blockchain explorer, RPC endpoint, or pinning provider is unavailable or unconfigured, requests fail closed (`HTTP 503` on API endpoints, exit code `4` on `eob`) rather than falling back to fabricated hashes or stub results.
+## Architecture at a Glance
 
-## Heuristic vs. Trained Components
+Four FastAPI domain services (`case-engine`, `voiceguard`, `shadowtrace`, `chaineye`) sit behind Nginx alongside a Next.js workstation UI, sharing canonical serialization (`eob.core.canonical`), provenance metadata (`shared.provenance`), JWT/Redis revocation auth (`shared.auth`), and bounded resource caches (`shared.bounded_store`). For offline or air-gapped investigations, the `eob` CLI runs the shared core directly against local SQLite without Docker, Redis, or Neo4j.
 
-| Component | Default Runtime Mode | With Configured Checkpoint | Notes |
-| --- | --- | --- | --- |
-| VoiceGuard Audio Screening | `heuristic` (`confidence: null`) | `live` when `VOICEGUARD_SPOOF_MODEL` or `VOICEGUARD_ECAPA_WEIGHTS` loads | Without checkpoints, uses deterministic spectral flatness and rolloff screening. Random HF heads and uncalibrated norm hacks are removed. |
-| ShadowTrace Stylometry | `heuristic` (`confidence: null`) | Cosine k-NN stays heuristic unless paired with a calibrated verifier | Fixed 653-dim feature vector (`lexical=4`, `syntactic=4`, `punct=5`, `char-ngram=256`, `bert=384` zero-padded when `SHADOWTRACE_LOAD_BERT` is unset). Deterministic across `PYTHONHASHSEED`. |
-| ChainEye GNN Classifier | `heuristic` (`root_category: "unknown"`, `confidence: null`) | `live` when `CHAIN_EYE_GNN_WEIGHTS` loads | VASP registry address lookup remains active as labeled metadata without fabricating GNN confidence scores. |
-| ChainEye Withdrawal Timing | `heuristic` (`freeze_urgency: "UNKNOWN"`, `confidence: null`) | `live` after training on labeled samples (`POST /predict/train`) | Uncalibrated heuristic time windows never invent urgency labels or confidence percentages. |
-| Case Engine Convergence | Signal-only | Computes Jaccard/cosine overlap from available timestamps + real Neo4j actor matches | Missing inputs stay `null` and are listed in `inputs_available` with no synthetic `wallet_` links. |
+- Interactive diagrams: [docs/eob-production-architecture.html](docs/eob-production-architecture.html)
+- Production scorecard and verified check ledger: [docs/PRODUCTION_READINESS_REPORT.md](docs/PRODUCTION_READINESS_REPORT.md)
 
-## What Is Simulated
-
-Simulated outputs exist solely for offline demos and integration drills when explicitly requested:
-
-1. Passing `--simulate` to `eob chain trace` or `allow_simulated: true` to ChainEye `/trace/wallet` or `/graph/{id}` generates deterministic mock EVM hop sequences tagged with `provenance.mode = "simulated"` and `"simulated": true`.
-2. Setting `NEXT_PUBLIC_DEMO=1` in the Next.js frontend reveals static demonstration data under a permanent `"SIMULATED DATA — NOT EVIDENCE"` banner. When unset (default), the UI fails cleanly on unreachable backends rather than substituting fabricated hashes or mock evidence.
-3. Synthetic training corpus profiles (`data-pipeline` and `services/shadowtrace/corpus.py`) represent synthetic personas (`"data_source": "synthetic"`), not real criminal threat intelligence.
-
-## Architecture and Ports
-
-| Service | Default Port | Role |
+| Service | Default Port | Responsibility |
 | --- | --- | --- |
-| Case Engine | `8000` | Case state machine, JWT auth, PDF & ZIP bundle export/import, Alembic DB (`Postgres`/`SQLite`), Celery + EVM anchoring |
-| VoiceGuard | `8001` | Audio upload screening, bounded streaming WebSocket, spectral/spoof inference |
-| ShadowTrace | `8002` | 653-dim stylometric fingerprinting, temporal activity histograms, NetworkX actor graph |
-| ChainEye | `8003` | Multi-chain tx explorer (Blockstream, Etherscan, Alchemy), clustering, GraphSAGE/withdrawal predictors |
-| Frontend | `3000` | Next.js workstation UI (hidden behind Nginx in production compose) |
-| Nginx | `80` / `443` | Reverse proxy (`/health/{cases,voice,shadow,chain}` and web ingress) |
+| `case-engine` | `8000` | Case state machine, JWT auth, Alembic DB (`Postgres`/`SQLite`), Celery webhook/anchor tasks, PDF & ZIP bundle export/import |
+| `voiceguard` | `8001` | Streaming audio screening, bounded WebSocket analysis, signed checkpoint or heuristic spoof inference |
+| `shadowtrace` | `8002` | Deterministic 653-dim stylometric fingerprinting, temporal activity histograms, NetworkX actor graph |
+| `chaineye` | `8003` | Multi-chain tx explorer (Blockstream, Etherscan, Alchemy), clustering, GraphSAGE/withdrawal timing predictors |
+| `frontend` | `3000` | Next.js workstation UI (hidden behind Nginx in production compose) |
+| `nginx` | `80` / `443` | Reverse proxy (`/health/{cases,voice,shadow,chain}` and web ingress) |
 
-## Standalone CLI (`eob`)
+---
 
-Install the Python package cleanly into your active environment:
+## Repository Layout
+
+```text
+.
+├── .github/workflows/          # Blocking CI (pytest, ruff, mypy, hardhat, tsc, docker, gitleaks)
+├── contracts/                  # EvidenceRegistry.sol, Hardhat tests, and deploy.ts
+├── data-pipeline/              # Synthetic corpus builders and eval_harness.py (EER/macro-F1/MAE)
+├── docs/                       # Architecture diagrams, threat model, perf measurements, readiness report
+├── eoa/                        # Legacy orchestration package preserved for compatibility
+├── eob/                        # Standalone offline CLI (`eob.cli`) and shared pure-Python core (`eob.core`)
+├── frontend/                   # Next.js App Router investigation dashboard
+├── infrastructure/             # Dev & hardened prod Docker Compose, Nginx, TLS certs, Prometheus alerts
+├── scripts/                    # Seeding, staging smoke checks, E2E anchor dry-run verification
+├── services/                   # FastAPI services: case-engine, voiceguard, shadowtrace, chaineye
+├── shared/                     # Auth, canonical wrapper, provenance, bounded stores, webhooks, checkpoints
+├── tests/                      # Unit, invariant, resource-bound, contract, and CLI test suite
+├── .editorconfig
+├── .env.example
+├── .env.production.example
+├── docker-compose.yml          # Convenience include -> infrastructure/docker-compose.yml
+├── Makefile
+├── pyproject.toml              # Package metadata and `eob` entrypoint
+├── pytest.ini
+└── SECURITY.md
+```
+
+---
+
+## Quickstart
+
+### 1. Standalone Offline CLI (`eob`)
 
 ```bash
+python -m venv .venv
+source .venv/bin/activate   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -e .
 eob doctor --json
 eob init
 ```
 
-Example offline case workflow:
+Run a complete offline case and bundle verification round-trip without Docker or external APIs:
 
 ```bash
 CASE_ID=$(eob case new --type "Crypto Fraud" --json | python -c "import sys,json; print(json.load(sys.stdin)['case_id'])")
-eob --offline audio analyze call.wav --case-id "$CASE_ID" --json
+eob --offline audio analyze sample.wav --case-id "$CASE_ID" --json
 eob --offline text attribute note.txt --case-id "$CASE_ID" --json
 eob case converge "$CASE_ID" --json
 eob case verify "$CASE_ID" --json
@@ -63,7 +78,63 @@ eob bundle export "$CASE_ID" -o case.zip
 eob bundle verify case.zip --json
 ```
 
-See [docs/PERF.md](docs/PERF.md) for measured cold-start timings and 60-second WAV memory usage, and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the security threat model.
+### 2. Full Stack via Docker Compose
+
+Development stack (Postgres, Neo4j, Redis, MinIO, Celery worker, four FastAPI services, Next.js frontend, Nginx):
+
+```bash
+cp .env.example .env
+# Edit .env to set non-empty JWT_SECRET, JWT_REFRESH_SECRET, POSTGRES_PASSWORD, NEO4J_PASSWORD
+docker compose -f infrastructure/docker-compose.yml up --build
+```
+
+Hardened production profile (non-root read-only containers, dropped capabilities, internal DB tier, fail-fast secret checks):
+
+```bash
+cp .env.production.example .env
+# Populate all required secrets and TLS certs as documented in .env.production.example
+docker compose -f infrastructure/docker-compose.prod.yml up --build -d
+```
+
+On Windows hosts with Docker Desktop running, validate health probes and DB tier isolation with:
+
+```powershell
+.\scripts\staging_smoke_test.ps1
+```
+
+### 3. Running Tests and Static Checks
+
+```bash
+pytest -q
+ruff check --select E4,E7,F,B023,PLW0602 eob shared services/case-engine services/voiceguard services/shadowtrace services/chaineye data-pipeline scripts
+mypy eob/core shared/canonical.py shared/provenance.py shared/bounded_store.py shared/observability.py shared/case_transfer.py shared/abi.py --ignore-missing-imports
+cd contracts && npx hardhat test
+cd ../frontend && npx tsc --noEmit
+```
+
+---
+
+## Provenance and Honesty Contract
+
+Every `EvidenceObject` emitted by an API route or CLI command includes a `provenance` object (`mode`, `provider`, `model_id`, `model_hash`, `canonicalization_version`, `tool_version`) and computes one canonical SHA-256 hash through `eob.core.canonical.canonical_sha256` (re-exported by `shared.canonical`):
+
+- `live`: Upstream blockchain/API provider response or SHA-256 verified model checkpoint (`shared/checkpoints.py`). Anchoring is marked verified only when `EvidenceRegistry.verify()` confirms a real transaction hash returned by a reachable RPC.
+- `heuristic`: Deterministic rule-based or uncheckpointed screening. In heuristic mode, `confidence` is `null` and `confidence_tier` is `"unknown"`.
+- `simulated`: Offline mock trace generated only when the caller explicitly passes `allow_simulated=true` (API) or `--simulate` (CLI). Simulated results never write to `chain_anchor`, `anchor_tx_hashes`, or Neo4j, and add a `"SIMULATED DATA — NOT EVIDENCE"` banner across UI and PDF exports.
+
+| Component | Default Mode | With Configured Checkpoint | Notes |
+| --- | --- | --- | --- |
+| VoiceGuard Audio Screening | `heuristic` (`confidence: null`) | `live` (`VOICEGUARD_SPOOF_MODEL` or `VOICEGUARD_ECAPA_WEIGHTS`) | Deterministic spectral flatness and rolloff screening; uncalibrated heads removed |
+| ShadowTrace Stylometry | `heuristic` (`confidence: null`) | Heuristic cosine k-NN unless paired with calibrated verifier | Fixed 653-dim feature vector; deterministic across `PYTHONHASHSEED` |
+| ChainEye GNN Classifier | `heuristic` (`root_category: "unknown"`, `confidence: null`) | `live` (`CHAIN_EYE_GNN_WEIGHTS`) | VASP address registry returns labeled metadata without fabricated GNN scores |
+| ChainEye Withdrawal Timing | `heuristic` (`freeze_urgency: "UNKNOWN"`, `confidence: null`) | `live` after `POST /predict/train` | Missing/untrained weights never fabricate urgency labels or percentages |
+| Case Engine Convergence | Signal-only | Computes overlap from real timestamps and Neo4j actor matches | Missing inputs stay `null` and are listed in `inputs_available` |
+
+### What Is Simulated
+
+1. Passing `--simulate` to `eob chain trace` or `allow_simulated: true` to ChainEye `/trace/wallet` or `/graph/{id}` returns deterministic mock EVM hops marked `provenance.mode = "simulated"` and `"simulated": true`.
+2. Setting `NEXT_PUBLIC_DEMO=1` enables static demonstration UI records under a permanent `"SIMULATED DATA — NOT EVIDENCE"` banner. When unset (default), the UI surfaces real HTTP errors instead of fake hashes or responses.
+3. Datasets in `data-pipeline/` and `services/shadowtrace/corpus.py` are synthetic profiles labeled `"data_source": "synthetic"`.
 
 ### CLI Exit Codes
 
@@ -71,22 +142,21 @@ See [docs/PERF.md](docs/PERF.md) for measured cold-start timings and 60-second W
 | --- | --- |
 | `0` | Success |
 | `1` | Unexpected internal error |
-| `2` | Usage or validation error (for example, invalid state transition) |
+| `2` | Usage or state-transition validation error |
 | `3` | Case, file, or evidence record not found |
-| `4` | Upstream provider, RPC, or anchoring key unavailable |
-| `5` | Canonical hash or bundle checksum integrity verification failed |
+| `4` | Upstream provider, RPC, or anchoring credential unavailable |
+| `5` | Canonical hash or bundle checksum verification failed |
 
-## Development and Testing
+---
 
-1. Configure `.env` from `.env.example` (required secrets: `JWT_SECRET`, `JWT_REFRESH_SECRET`, `POSTGRES_PASSWORD`, `NEO4J_PASSWORD`).
-2. Apply database schema via Alembic (`alembic upgrade head` inside `services/case-engine`).
-3. Run tests and static checks:
+## Documentation Index
 
-```bash
-pytest -q
-ruff check eob shared services/case-engine services/voiceguard services/shadowtrace services/chaineye
-cd contracts && npx hardhat test
-cd ../frontend && npx tsc --noEmit
-```
-
-4. Start containerized services with `docker compose -f infrastructure/docker-compose.yml up --build` (or `infrastructure/docker-compose.prod.yml` for hardened read-only production deployment).
+| Document | Purpose |
+| --- | --- |
+| [docs/PRODUCTION_READINESS_REPORT.md](docs/PRODUCTION_READINESS_REPORT.md) | Domain readiness scorecard, local check results, and remote deployment prerequisites |
+| [docs/PERF.md](docs/PERF.md) | Measured `eob` cold-start timings, 60-second WAV peak RSS, and test baseline |
+| [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | STRIDE threat model (ZIP import bounds, SSRF guards, provider spoofing, RBAC) |
+| [docs/EVIDENCE_CONTRACT.md](docs/EVIDENCE_CONTRACT.md) | Canonical `evidence-v1` hashing and bundle schema contract |
+| [.env.production.example](.env.production.example) | Required production secrets, TLS paths, and secret generation commands |
+| [scripts/staging_smoke_test.ps1](scripts/staging_smoke_test.ps1) | Automated production Compose health, Alembic, and DB port-isolation probe |
+| [SECURITY.md](SECURITY.md) | Vulnerability disclosure policy and security hardening notes |
