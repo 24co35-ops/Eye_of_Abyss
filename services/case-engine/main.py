@@ -11,7 +11,6 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import (
-    BackgroundTasks,
     Depends,
     FastAPI,
     File,
@@ -71,11 +70,11 @@ from shared.schemas import (
     ModuleEvidence,
 )
 from shared.webhooks import (
-    dispatch_webhook_event,
     list_webhook_dlq,
     list_webhooks,
     register_webhook,
     remove_webhook,
+    trigger_webhook_event,
 )
 
 logger = setup_logger("case-engine")
@@ -229,7 +228,6 @@ async def submit_evidence(
     case_id: str,
     body: ModuleEvidence,
     db: DB,
-    background_tasks: BackgroundTasks,
     user: Annotated[TokenPayload, Depends(require_role(Role.INVESTIGATOR, Role.SUPERVISOR, Role.OWNER))],
 ):
     case = await _get_case_or_404(case_id, db)
@@ -291,8 +289,7 @@ async def submit_evidence(
 
     await db.commit()
 
-    background_tasks.add_task(
-        dispatch_webhook_event,
+    await trigger_webhook_event(
         "evidence.submitted",
         {
             "case_id": str(case.case_id),
@@ -303,8 +300,7 @@ async def submit_evidence(
         },
     )
     if confidence_tier == "high":
-        background_tasks.add_task(
-            dispatch_webhook_event,
+        await trigger_webhook_event(
             "threat.high_alert",
             {
                 "case_id": str(case.case_id),
@@ -320,8 +316,7 @@ async def submit_evidence(
         try:
             signals = await compute_convergence_inline(str(case.case_id))
             if isinstance(signals, dict) and (signals.get("convergence_confidence") or 0) >= 0.75:
-                background_tasks.add_task(
-                    dispatch_webhook_event,
+                await trigger_webhook_event(
                     "threat.high_alert",
                     {
                         "case_id": str(case.case_id),
@@ -358,7 +353,6 @@ async def get_convergence(case_id: str, db: DB, user: CurrentUser):
 async def anchor_case(
     case_id: str,
     db: DB,
-    background_tasks: BackgroundTasks,
     user: Annotated[TokenPayload, Depends(require_role(Role.SUPERVISOR, Role.OWNER))],
 ):
     """SUPERVISOR+ — triggers Polygon anchoring for all unanchored evidence."""
@@ -421,8 +415,7 @@ async def anchor_case(
 
     if os.getenv("ANCHOR_INLINE", "0") == "1" and not errors:
         _metrics.record_provider(ok=True)
-        background_tasks.add_task(
-            dispatch_webhook_event,
+        await trigger_webhook_event(
             "case.anchored",
             {
                 "case_id": case_id,

@@ -293,6 +293,83 @@ def test_webhook_retries_backoff_and_dlq(monkeypatch):
     assert dlq[0]["event"] == "evidence.submitted"
 
 
+def test_celery_webhook_task_retries_backoff_dlq_and_ssrf(monkeypatch):
+    """Durable Celery webhook task schedules exponential backoff, records DLQ on exhaustion, and blocks SSRF."""
+    from services.case_engine.tasks import deliver_webhook_task
+    from shared import webhooks
+
+    webhooks._WEBHOOKS.clear()
+    webhooks._DLQ.clear()
+    monkeypatch.setattr(webhooks, "_get_redis", lambda: None)
+    monkeypatch.setattr(webhooks, "assert_public_http_url", lambda url, https_only=False: url)
+
+    # Production mode without REDIS_URL fails closed on webhook trigger
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    with pytest.raises(RuntimeError, match="REDIS_URL"):
+        asyncio.run(webhooks.trigger_webhook_event("evidence.submitted", {"case_id": "c1"}))
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    # 1. Enqueue queues Celery tasks when REDIS_URL is set
+    sub = webhooks.register_webhook("https://example.com/hook", events=["evidence.submitted"])
+    queued = []
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    cnt = asyncio.run(
+        webhooks.trigger_webhook_event(
+            "evidence.submitted",
+            {"case_id": "c1"},
+            enqueue_fn=lambda sid, ev, body: queued.append((sid, ev, body)),
+        )
+    )
+    assert cnt == 1
+    assert queued[0][0] == sub["id"]
+
+    # 2. Transient HTTP failure schedules retry with exponential backoff
+    monkeypatch.setattr(webhooks, "_send_webhook_sync", lambda *a: (False, "HTTP 502"))
+    monkeypatch.setattr(webhooks, "WEBHOOK_RETRY_BASE_SEC", 2.0)
+
+    class _RetryCalled(Exception):
+        def __init__(self, countdown):
+            self.countdown = countdown
+
+    def _fake_retry(*, exc=None, countdown=None):
+        raise _RetryCalled(countdown)
+
+    monkeypatch.setattr(deliver_webhook_task, "retry", _fake_retry)
+    deliver_webhook_task.push_request(retries=1)
+    try:
+        with pytest.raises(_RetryCalled) as rc:
+            deliver_webhook_task.run(sub["id"], "evidence.submitted", '{"ok":1}')
+        assert rc.value.countdown == 4
+    finally:
+        deliver_webhook_task.pop_request()
+
+    # 3. Exhausted retries move event to DLQ
+    deliver_webhook_task.push_request(retries=deliver_webhook_task.max_retries)
+    try:
+        res = deliver_webhook_task.run(sub["id"], "evidence.submitted", '{"ok":1}')
+        assert res["status"] == "dlq"
+        assert res["permanent"] is False
+    finally:
+        deliver_webhook_task.pop_request()
+
+    # 4. SSRF violation goes straight to DLQ without retry
+    webhooks._DLQ.clear()
+    monkeypatch.undo()
+    sub_ssrf = webhooks.WebhookSubscription(
+        id="ssrf12345678",
+        url="http://169.254.169.254/latest/meta-data",
+        encrypted_secret="sec",
+        events=["*"],
+    )
+    webhooks._WEBHOOKS[sub_ssrf.id] = sub_ssrf
+    res_ssrf = deliver_webhook_task.run(sub_ssrf.id, "evidence.submitted", '{"ok":1}')
+    assert res_ssrf["status"] == "dlq"
+    assert res_ssrf["permanent"] is True
+    assert "SSRF_BLOCKED" in res_ssrf["error"]
+    assert len(webhooks.list_webhook_dlq()) == 1
+
+
 def test_all_services_expose_metrics_and_request_id():
     from services.case_engine.main import app as ce_app
     from services.chaineye.main import app as ch_app

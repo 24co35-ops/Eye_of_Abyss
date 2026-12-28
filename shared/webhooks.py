@@ -113,6 +113,19 @@ def register_webhook(url: str, secret: str | None = None, events: list[str] | No
     }
 
 
+def get_webhook(sub_id: str) -> WebhookSubscription | None:
+    """Lookup a single webhook subscription from Redis or bounded memory fallback."""
+    r = _get_redis()
+    if r:
+        try:
+            raw = r.hget("eob:webhooks", sub_id)
+            if raw:
+                return WebhookSubscription.model_validate_json(raw)
+        except Exception:
+            pass
+    return _WEBHOOKS.get(sub_id)
+
+
 def _list_raw_webhooks() -> list[WebhookSubscription]:
     r = _get_redis()
     if r:
@@ -123,6 +136,23 @@ def _list_raw_webhooks() -> list[WebhookSubscription]:
         except Exception:
             pass
     return list(_WEBHOOKS.values())
+
+
+def matching_webhooks(event_type: str) -> list[WebhookSubscription]:
+    """Return active webhook subscriptions subscribed to event_type or wildcard."""
+    return [
+        sub for sub in _list_raw_webhooks()
+        if sub.is_active and ("*" in sub.events or event_type in sub.events)
+    ]
+
+
+def build_webhook_payload(event_type: str, data: dict[str, Any]) -> bytes:
+    payload = {
+        "event": event_type,
+        "timestamp": datetime.now(UTC).isoformat(),
+        "data": data,
+    }
+    return json.dumps(payload, default=str).encode("utf-8")
 
 
 def list_webhooks() -> list[WebhookPublicView]:
@@ -156,15 +186,22 @@ def remove_webhook(sub_id: str) -> bool:
     return deleted
 
 
-def _record_dlq(sub: WebhookSubscription, event_type: str, payload_bytes: bytes, error: str) -> None:
+def record_webhook_dlq(
+    subscription_id: str,
+    url: str,
+    event_type: str,
+    payload_bytes: bytes | int,
+    error: str,
+) -> dict[str, Any]:
+    size = payload_bytes if isinstance(payload_bytes, int) else len(payload_bytes)
     entry = {
-        "id": hashlib.sha256(f"{sub.id}:{event_type}:{time.time()}".encode()).hexdigest()[:16],
-        "subscription_id": sub.id,
-        "url": sub.url,
+        "id": hashlib.sha256(f"{subscription_id}:{event_type}:{time.time()}".encode()).hexdigest()[:16],
+        "subscription_id": subscription_id,
+        "url": url,
         "event": event_type,
         "error": error,
         "failed_at": datetime.now(UTC).isoformat(),
-        "payload_size": len(payload_bytes),
+        "payload_size": size,
     }
     _DLQ.set(entry["id"], entry)
     r = _get_redis()
@@ -174,6 +211,11 @@ def _record_dlq(sub: WebhookSubscription, event_type: str, payload_bytes: bytes,
             r.ltrim("eob:webhooks:dlq", 0, 499)
         except Exception:
             pass
+    return entry
+
+
+def _record_dlq(sub: WebhookSubscription, event_type: str, payload_bytes: bytes, error: str) -> None:
+    record_webhook_dlq(sub.id, sub.url, event_type, payload_bytes, error)
 
 
 def list_webhook_dlq() -> list[dict[str, Any]]:
@@ -217,9 +259,35 @@ def _send_webhook_sync(url: str, secret: str, payload_bytes: bytes, event_type: 
             if 200 <= resp.status < 300:
                 return True, ""
             return False, f"HTTP {resp.status}"
+    except UnsafeUrlError as exc:
+        logger.warning(f"Webhook delivery blocked by SSRF guard for {url} ({event_type}): {exc}")
+        return False, f"SSRF_BLOCKED: {exc}"
     except Exception as exc:
         logger.warning(f"Webhook delivery failed for {url} ({event_type}): {exc}")
         return False, str(exc)
+
+
+def deliver_single_webhook(
+    sub_id: str,
+    event_type: str,
+    payload_bytes: bytes,
+) -> tuple[bool, bool, str, str]:
+    """Deliver a single webhook attempt synchronously for Celery workers.
+
+    Returns (delivered, permanent_failure, url, error_detail).
+    """
+    sub = get_webhook(sub_id)
+    if sub is None or not sub.is_active:
+        return False, True, "", f"Webhook subscription '{sub_id}' missing or inactive"
+
+    try:
+        safe_url = assert_public_http_url(sub.url, https_only=is_production())
+    except UnsafeUrlError as exc:
+        return False, True, sub.url, f"SSRF_BLOCKED: {exc}"
+
+    ok, err = _send_webhook_sync(safe_url, _decrypt_secret(sub.encrypted_secret), payload_bytes, event_type)
+    permanent = err.startswith("SSRF_BLOCKED:")
+    return ok, permanent, safe_url, err
 
 
 async def _deliver_with_retries(
@@ -255,18 +323,9 @@ async def dispatch_webhook_event(
     attempts: int | None = None,
     base_delay: float | None = None,
 ) -> int:
-    """Dispatch an event to all matching webhook subscriptions with retries & DLQ."""
-    payload = {
-        "event": event_type,
-        "timestamp": datetime.now(UTC).isoformat(),
-        "data": data,
-    }
-    payload_bytes = json.dumps(payload, default=str).encode("utf-8")
-
-    matching = [
-        sub for sub in _list_raw_webhooks()
-        if sub.is_active and ("*" in sub.events or event_type in sub.events)
-    ]
+    """In-process async fallback for unit/offline tests (no Celery broker)."""
+    payload_bytes = build_webhook_payload(event_type, data)
+    matching = matching_webhooks(event_type)
 
     if not matching:
         return 0
@@ -276,5 +335,42 @@ async def dispatch_webhook_event(
         return_exceptions=True,
     )
     delivered = sum(1 for r in results if r is True)
-    logger.info(f"Dispatched {event_type} to {len(matching)} endpoints ({delivered} succeeded)")
+    logger.info(f"Dispatched {event_type} inline to {len(matching)} endpoints ({delivered} succeeded)")
     return delivered
+
+
+async def trigger_webhook_event(
+    event_type: str,
+    data: dict[str, Any],
+    *,
+    enqueue_fn: Any = None,
+) -> int:
+    """Enqueue webhook delivery onto durable Celery workers when Redis is configured.
+
+    Production mode fails closed if REDIS_URL is missing.
+    Non-production offline/unit-test environments fall back cleanly to inline delivery.
+    """
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if is_production() and not redis_url:
+        raise RuntimeError("REDIS_URL must be configured in production for durable webhook dispatch")
+
+    matching = matching_webhooks(event_type)
+    if not matching:
+        return 0
+
+    payload_json = build_webhook_payload(event_type, data).decode("utf-8")
+    use_celery = enqueue_fn is not None or (
+        bool(redis_url) and os.getenv("WEBHOOK_INLINE", "0") != "1"
+    )
+    if use_celery:
+        if enqueue_fn is None:
+            from services.case_engine.tasks import deliver_webhook_task
+            enqueue_fn = deliver_webhook_task.delay
+        queued = 0
+        for sub in matching:
+            await asyncio.to_thread(enqueue_fn, sub.id, event_type, payload_json)
+            queued += 1
+        logger.info(f"Queued {queued} Celery webhook tasks for {event_type}")
+        return queued
+
+    return await dispatch_webhook_event(event_type, data)

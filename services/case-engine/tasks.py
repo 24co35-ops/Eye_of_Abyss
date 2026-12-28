@@ -66,8 +66,8 @@ def anchor_evidence_task(evidence_id: str, case_id: str, evidence_data: dict | N
                     case.audit_log = log
                     db.add(AuditLog(case_id=case.case_id, actor="system", action="ANCHORED", detail={"evidence_id": evidence_id, "tx_hash": tx_hash}))
                 await db.commit()
-        from shared.webhooks import dispatch_webhook_event
-        await dispatch_webhook_event(
+        from shared.webhooks import trigger_webhook_event
+        await trigger_webhook_event(
             "case.anchored",
             {
                 "case_id": case_id,
@@ -117,6 +117,47 @@ def compute_convergence_task(case_id: str):
     except Exception as exc:
         logger.error("compute_convergence_task failed for %s: %s", case_id, exc)
         return {"error": str(exc), "case_id": case_id}
+
+
+# ── Durable webhook delivery ──────────────────────────────────────────────────
+
+@celery_app.task(
+    bind=True,
+    name="tasks.deliver_webhook",
+    max_retries=int(os.getenv("WEBHOOK_RETRY_ATTEMPTS", "3")),
+)
+def deliver_webhook_task(
+    self,
+    subscription_id: str,
+    event_type: str,
+    payload_json: str,
+):
+    """Deliver signed webhook in Celery with exponential backoff, SSRF check, and DLQ."""
+    from shared.webhooks import (
+        WEBHOOK_RETRY_BASE_SEC,
+        deliver_single_webhook,
+        record_webhook_dlq,
+    )
+
+    payload_bytes = payload_json.encode("utf-8")
+    delivered, permanent, url, err = deliver_single_webhook(
+        subscription_id, event_type, payload_bytes
+    )
+    if delivered:
+        return {"status": "delivered", "subscription_id": subscription_id, "event": event_type}
+
+    if permanent or self.request.retries >= self.max_retries:
+        record_webhook_dlq(subscription_id, url, event_type, payload_bytes, err or "delivery failed")
+        return {
+            "status": "dlq",
+            "permanent": permanent,
+            "subscription_id": subscription_id,
+            "event": event_type,
+            "error": err,
+        }
+
+    countdown = max(1, int(max(1.0, WEBHOOK_RETRY_BASE_SEC) * (2 ** self.request.retries)))
+    raise self.retry(exc=RuntimeError(err or "webhook delivery failed"), countdown=countdown)
 
 
 # ── Generate PDF ──────────────────────────────────────────────────────────────
