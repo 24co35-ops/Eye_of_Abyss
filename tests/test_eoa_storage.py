@@ -75,6 +75,8 @@ async def test_evidence_idempotency_deduplication(isolated_env: Path):
     backend = get_storage_backend()
     try:
         case = await backend.create_case(created_by="ANALYST_1")
+        from shared.provenance import Provenance
+
         ev1 = EvidenceObject(
             case_id=case.case_id,
             module_id="shadowtrace",
@@ -83,6 +85,12 @@ async def test_evidence_idempotency_deduplication(isolated_env: Path):
             confidence=0.88,
             confidence_tier="high",
             payload={"sample": "escrow pgp key", "index": 1},
+            provenance=Provenance(
+                mode="heuristic",
+                provider="shadowtrace.stylometry",
+                model_id="stylometry-knn-v1",
+                model_hash="none",
+            ),
         )
         ev1.hash_sha256 = compute_canonical_evidence_hash(ev1.model_dump(mode="json"))
 
@@ -116,6 +124,8 @@ async def test_submit_evidence_missing_case_rolls_back(isolated_env: Path):
     """Verify strict atomic behavior when auto_create_case is False."""
     backend = get_storage_backend()
     try:
+        from shared.provenance import Provenance
+
         ev = EvidenceObject(
             case_id=uuid4(),
             module_id="chaineye",
@@ -124,6 +134,12 @@ async def test_submit_evidence_missing_case_rolls_back(isolated_env: Path):
             confidence=0.79,
             confidence_tier="high",
             payload={"wallet": "0x123"},
+            provenance=Provenance(
+                mode="heuristic",
+                provider="chaineye.ethereum",
+                model_id="vasp-registry-heuristic",
+                model_hash="none",
+            ),
         )
         with pytest.raises(ValueError, match="does not exist"):
             await backend.submit_evidence(ev, auto_create_case=False)
@@ -163,3 +179,4 @@ def test_config_upgrades_on_postgres_dsn(isolated_env: Path, monkeypatch: pytest
     remote_cfg = StorageConfig.resolve()
     assert remote_cfg.is_remote_db is True
     assert remote_cfg.database_url.startswith("postgresql+asyncpg://")
+

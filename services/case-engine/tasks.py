@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import UTC
 
 from celery import Celery
 
@@ -18,52 +19,89 @@ celery_app.conf.task_serializer = "json"
 # ── Anchor evidence ───────────────────────────────────────────────────────────
 
 @celery_app.task(name="tasks.anchor_evidence")
-def anchor_evidence_task(evidence_id: str, case_id: str, evidence_data: dict = None):
-    """Pin to IPFS via Pinata → anchor on Polygon → write tx/cid back to DB."""
-    from anchoring.anchor import anchor_evidence, compute_evidence_hash
+def anchor_evidence_task(evidence_id: str, case_id: str, evidence_data: dict | None = None):
+    """Fetch real Evidence row, pin to IPFS via Pinata, anchor on Polygon, and write tx/cid back."""
+    import uuid as _uuid
+    from datetime import datetime
 
-    payload = evidence_data or {"evidence_id": evidence_id, "case_id": case_id, "module_id": "case-engine"}
-    try:
-        result = asyncio.run(anchor_evidence(payload))
-        tx_hash  = result.get("tx_hash")
+    from sqlalchemy import select
+
+    from services.case_engine.anchoring.anchor import anchor_evidence
+    from services.case_engine.db import AuditLog, Case, Evidence, SessionLocal
+    from shared.canonical import evidence_to_canonical_dict
+
+    async def _load_and_anchor():
+        async with SessionLocal() as db:
+            ev = (await db.execute(
+                select(Evidence).where(Evidence.evidence_id == _uuid.UUID(evidence_id))
+            )).scalar_one_or_none()
+            if ev is None:
+                raise ValueError(f"Evidence {evidence_id} not found for case {case_id}")
+            payload = evidence_data if evidence_data is not None else evidence_to_canonical_dict(ev)
+
+        result = await anchor_evidence(payload)
+        tx_hash = result.get("tx_hash")
         ipfs_cid = result.get("ipfs_cid")
+        if not tx_hash:
+            raise RuntimeError("Anchoring returned empty tx_hash")
 
-        # Write anchoring results back to Evidence row
-        async def _write_back():
-            import uuid as _uuid
-            from db import Evidence, SessionLocal
-            from sqlalchemy import select
-            async with SessionLocal() as db:
-                ev = (await db.execute(
-                    select(Evidence).where(Evidence.evidence_id == _uuid.UUID(evidence_id))
-                )).scalar_one_or_none()
-                if ev:
-                    ev.chain_anchor = tx_hash
-                    ev.ipfs_cid     = ipfs_cid
-                    # Mark case ANCHORED if all evidence is now anchored
-                    from db import Case
-                    from sqlalchemy import select as _sel
-                    case = (await db.execute(_sel(Case).where(Case.case_id == ev.case_id))).scalar_one_or_none()
-                    if case:
-                        all_ev = (await db.execute(_sel(Evidence).where(Evidence.case_id == case.case_id))).scalars().all()
-                        if all(e.chain_anchor for e in all_ev):
-                            case.status = "ANCHORED"
-                            hashes = list(case.anchor_tx_hashes or [])
-                            if tx_hash and tx_hash not in hashes:
-                                hashes.append(tx_hash)
-                            case.anchor_tx_hashes = hashes
-                            log = list(case.audit_log or [])
-                            from datetime import datetime, timezone
-                            log.append({"ts": datetime.now(timezone.utc).isoformat(), "actor": "system", "action": f"ANCHORED tx={tx_hash}"})
-                            case.audit_log = log
-                    await db.commit()
+        async with SessionLocal() as db:
+            ev = (await db.execute(
+                select(Evidence).where(Evidence.evidence_id == _uuid.UUID(evidence_id))
+            )).scalar_one_or_none()
+            if ev:
+                ev.chain_anchor = tx_hash
+                ev.ipfs_cid = ipfs_cid
+                case = (await db.execute(select(Case).where(Case.case_id == ev.case_id))).scalar_one_or_none()
+                if case:
+                    all_ev = (await db.execute(select(Evidence).where(Evidence.case_id == case.case_id))).scalars().all()
+                    if all(e.chain_anchor for e in all_ev):
+                        case.status = "ANCHORED"
+                    hashes = list(case.anchor_tx_hashes or [])
+                    if tx_hash not in hashes:
+                        hashes.append(tx_hash)
+                    case.anchor_tx_hashes = hashes
+                    log = list(case.audit_log or [])
+                    log.append({"ts": datetime.now(UTC).isoformat(), "actor": "system", "action": f"ANCHORED tx={tx_hash}"})
+                    case.audit_log = log
+                    db.add(AuditLog(case_id=case.case_id, actor="system", action="ANCHORED", detail={"evidence_id": evidence_id, "tx_hash": tx_hash}))
+                await db.commit()
+        from shared.webhooks import dispatch_webhook_event
+        await dispatch_webhook_event(
+            "case.anchored",
+            {
+                "case_id": case_id,
+                "evidence_id": evidence_id,
+                "tx_hash": tx_hash,
+                "ipfs_cid": ipfs_cid,
+            },
+        )
+        return result
 
-        asyncio.run(_write_back())
-        logger.info("Anchored evidence %s: tx=%s cid=%s", evidence_id, tx_hash, ipfs_cid)
+    async def _record_anchor_failure(err_msg: str):
+        async with SessionLocal() as db:
+            case = (await db.execute(
+                select(Case).where(Case.case_id == _uuid.UUID(case_id))
+            )).scalar_one_or_none()
+            if case:
+                case.status = "READY_TO_ANCHOR"
+                log = list(case.audit_log or [])
+                log.append({"ts": datetime.now(UTC).isoformat(), "actor": "system", "action": f"ANCHOR_FAILED: {err_msg}"})
+                case.audit_log = log
+                db.add(AuditLog(case_id=case.case_id, actor="system", action="ANCHOR_FAILED", detail={"evidence_id": evidence_id, "error": err_msg}))
+                await db.commit()
+
+    try:
+        result = asyncio.run(_load_and_anchor())
+        logger.info("Anchored evidence %s: tx=%s cid=%s", evidence_id, result.get("tx_hash"), result.get("ipfs_cid"))
         return result
     except Exception as exc:
         logger.error("anchor_evidence_task failed for %s: %s", evidence_id, exc)
-        return {"error": str(exc), "evidence_id": evidence_id, "case_id": case_id}
+        try:
+            asyncio.run(_record_anchor_failure(str(exc)))
+        except Exception as audit_exc:
+            logger.error("Failed to persist ANCHOR_FAILED audit for %s: %s", case_id, audit_exc)
+        return {"status": "error", "error": str(exc), "evidence_id": evidence_id, "case_id": case_id}
 
 
 # ── Compute convergence ───────────────────────────────────────────────────────
@@ -71,7 +109,7 @@ def anchor_evidence_task(evidence_id: str, case_id: str, evidence_data: dict = N
 @celery_app.task(name="tasks.compute_convergence")
 def compute_convergence_task(case_id: str):
     """Compute CrossModuleSignals and write to cases.convergence."""
-    from convergence import compute_and_save
+    from services.case_engine.convergence import compute_and_save
     try:
         signals = asyncio.run(compute_and_save(case_id))
         logger.info("Convergence for case %s: %s", case_id, signals)
@@ -96,9 +134,11 @@ def generate_pdf_task(case_id: str):
 
 async def _generate_and_upload(case_id: str) -> str:
     import uuid as _uuid
-    from db import Case, Evidence, SessionLocal
+
     from sqlalchemy import select
-    import pdf_export
+
+    from services.case_engine import pdf_export
+    from services.case_engine.db import Case, Evidence, SessionLocal
 
     async with SessionLocal() as db:
         cid  = _uuid.UUID(case_id)
@@ -118,16 +158,14 @@ async def _generate_and_upload(case_id: str) -> str:
         "anchor_tx_hashes": case.anchor_tx_hashes or [],
         "convergence":     case.convergence or {},
     }
-    ev_list   = [{"module_id": r.module_id, "verdict": r.verdict, "confidence": r.confidence,
-                  "confidence_tier": r.confidence_tier, "hash_sha256": r.hash_sha256,
-                  "chain_anchor": r.chain_anchor, "ipfs_cid": r.ipfs_cid, "payload": r.payload or {}}
-                 for r in rows]
+    from shared.canonical import evidence_to_canonical_dict
+    ev_list = [evidence_to_canonical_dict(r) for r in rows]
     audit_log = case.audit_log or []
 
     pdf_bytes = pdf_export.generate(case_dict, ev_list, audit_log)
 
     try:
-        from shared.storage import ensure_buckets, upload_file, get_presigned_url
+        from shared.storage import ensure_buckets, get_presigned_url, upload_file
         ensure_buckets()
         key = f"cases/{case_id}/case_file.pdf"
         upload_file("pdfs", key, pdf_bytes, "application/pdf")

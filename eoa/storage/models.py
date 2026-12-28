@@ -65,7 +65,7 @@ class EOAEvidence(EOABase):
     created_by = Column(String(120), nullable=False, default="OFFICER_CLI")
     verdict = Column(Text, nullable=False)
     verdict_code = Column(String(60), nullable=False)
-    confidence = Column(Float, nullable=False)
+    confidence = Column(Float, nullable=True)
     confidence_tier = Column(String(10), nullable=False)
     payload = Column(JSON, nullable=False, default=dict)
     artifacts = Column(JSON, nullable=False, default=list)
@@ -106,3 +106,4 @@ class EOAAnchorRecord(EOABase):
     last_error = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
+

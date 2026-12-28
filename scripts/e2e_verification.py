@@ -11,7 +11,7 @@ Validates all 5 phases:
 from __future__ import annotations
 
 import base64
-import importlib.util
+import importlib
 import io
 import json
 import os
@@ -19,10 +19,7 @@ import sys
 import uuid
 from pathlib import Path
 
-# Add project root and all services to sys.path
 _ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(_ROOT))
-sys.path.insert(0, str(_ROOT / "shared"))
 
 from fastapi.testclient import TestClient
 import numpy as np
@@ -33,7 +30,6 @@ def load_module_from_file(module_name: str, file_path: Path):
     spec = importlib.util.spec_from_file_location(module_name, str(file_path))
     mod = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = mod
-    sys.path.insert(0, str(file_path.parent))
     spec.loader.exec_module(mod)
     return mod
 
@@ -62,7 +58,7 @@ def test_e2e_pipeline():
 
     # 1. VoiceGuard (Port 8001)
     vg_mod = load_module_from_file("voiceguard_app", _ROOT / "services" / "voiceguard" / "main.py")
-    import inference.model as vg_model  # type: ignore[import]
+    from services.voiceguard.inference import model as vg_model
     vg_model._wav2vec_pipeline = None
     vg_model._ecapa_model = vg_model.ECAPAStub()
     vg_model._ecapa_model.eval()
@@ -95,7 +91,7 @@ def test_e2e_pipeline():
     os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{test_db_file.as_posix()}"
     case_mod = load_module_from_file("case_engine_app", _ROOT / "services" / "case-engine" / "main.py")
     import asyncio
-    import db as ce_db  # type: ignore[import]
+    from services.case_engine import db as ce_db
     asyncio.run(ce_db.create_tables())
     
     case_client = TestClient(case_mod.app)

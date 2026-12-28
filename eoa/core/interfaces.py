@@ -13,15 +13,13 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
+from shared.canonical import canonical_sha256
 from shared.schemas import EvidenceObject
 
 
 def compute_canonical_evidence_hash(payload: dict) -> str:
-    """Compute deterministic SHA-256 hash per docs/EVIDENCE_CONTRACT.md §2."""
-    keys_to_exclude = {"hash_sha256", "chain_anchor", "ipfs_cid", "cross_signals"}
-    clean_dict = {k: v for k, v in payload.items() if k not in keys_to_exclude}
-    canonical_json = json.dumps(clean_dict, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
-    return "0x" + hashlib.sha256(canonical_json).hexdigest()
+    """Compute deterministic SHA-256 hash via shared.canonical."""
+    return canonical_sha256(payload)
 
 
 class AnalysisError(Exception):
@@ -82,3 +80,4 @@ class EvidenceModule(Protocol):
     async def analyze(self, input_data: ModuleInput) -> EvidenceObject:
         """Execute forensic analysis in-process and return a canonical EvidenceObject."""
         ...
+

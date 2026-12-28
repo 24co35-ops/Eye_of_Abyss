@@ -37,3 +37,4 @@ def get_module(module_id: str) -> EvidenceModule:
 def list_available_modules() -> list[str]:
     """Return all available module IDs."""
     return sorted(list(_MODULE_FACTORIES.keys()))
+

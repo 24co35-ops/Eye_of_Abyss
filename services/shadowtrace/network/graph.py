@@ -12,8 +12,7 @@ from __future__ import annotations
 import io
 import json
 import logging
-import uuid
-from typing import Any, Optional
+from typing import Any
 
 import networkx as nx
 
@@ -25,13 +24,11 @@ _actor_graph: nx.DiGraph = nx.DiGraph()
 
 def get_actor_graph() -> nx.DiGraph:
     """Return the global NetworkX actor graph."""
-    global _actor_graph
     return _actor_graph
 
 
 def reset_actor_graph() -> None:
     """Clear all nodes and edges from the actor graph."""
-    global _actor_graph
     _actor_graph.clear()
 
 
@@ -40,10 +37,10 @@ def add_actor_node(
     handle: str,
     platform: str,
     archetype: str = "unknown",
-    metadata: Optional[dict[str, Any]] = None,
+    metadata: dict[str, Any] | None = None,
 ) -> None:
     """Add or update an actor node in the graph."""
-    attrs = {
+    attrs: dict[str, Any] = {
         "id": actor_id,
         "label": handle or actor_id,
         "handle": handle,
@@ -65,7 +62,7 @@ def add_actor_edge(
     dst_id: str,
     edge_type: str = "co_posting",
     weight: float = 1.0,
-    metadata: Optional[dict[str, Any]] = None,
+    metadata: dict[str, Any] | None = None,
 ) -> None:
     """Add or update an edge between two actors."""
     attrs = {

@@ -3,9 +3,9 @@ version: "3.9"
 # ══════════════════════════════════════════════════════════════════════════════
 # Eye of Abyss — Hardened Production Deployment Configuration
 # - Strict network isolation: db_tier is internal with no internet/host access
-# - No database or backend ports published to host; only Nginx (80/443) and optionally frontend
+# - Only Nginx (80/443) publishes host ports; frontend and backends stay internal
 # - Mandatory strong secrets via :? validation (fails startup if missing)
-# - TLS termination via Nginx with automated HTTP -> HTTPS redirection
+# - Every service runs non-root with read_only, cap_drop: [ALL], no-new-privileges
 # ══════════════════════════════════════════════════════════════════════════════
 
 networks:
@@ -17,7 +17,16 @@ networks:
 services:
   # ── Databases & Persistence (Isolated on db_tier, no host ports) ───────────
   postgres:
-    image: postgres:15-alpine
+    image: postgres:15-alpine@sha256:71280c83ff4f237f613c69f706729310e1ab65f70f6c06824bc53ba6b7480875
+    user: "70:70"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-eyeofabyss}
@@ -39,7 +48,17 @@ services:
           memory: 2048M
 
   neo4j:
-    image: neo4j:5.19.0-community
+    image: neo4j:5.19.0-community@sha256:e5a03c2b120da495ac6d3198849818d54e6dec6209c79b975b5b5a235b2b86e4
+    user: "7474:7474"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/lib/neo4j/logs
+      - /var/lib/neo4j/run
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     environment:
       NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env}
@@ -60,7 +79,15 @@ services:
           memory: 2048M
 
   redis:
-    image: redis:7.2-alpine
+    image: redis:7.2-alpine@sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335
+    user: "999:999"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     command: redis-server --appendonly yes --requirepass "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"
     networks:
@@ -72,9 +99,22 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
 
   minio:
-    image: minio/minio:latest
+    image: cgr.dev/chainguard/minio@sha256:7cba7a29c46ea160cf4680fec4071732fb46837c2ef403bd322cd8ed8a7c2589
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
@@ -89,23 +129,33 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
 
   # ── Migrations + Seed (one-shot) ───────────────────────────────────────────
   migrate:
     build:
-      context: ../services/case-engine
+      context: ..
+      dockerfile: services/case-engine/Dockerfile
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       ENVIRONMENT: production
       DATABASE_URL: postgresql://${POSTGRES_USER:-eyeofabyss}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-eyeofabyss}
-      PYTHONPATH: /shared:/app
       SEED_OWNER_EMAIL: ${SEED_OWNER_EMAIL:-owner@eyeofabyss.local}
       SEED_OWNER_PASSWORD: ${SEED_OWNER_PASSWORD:?Set SEED_OWNER_PASSWORD in .env}
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
-      - ../scripts:/scripts:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -117,7 +167,16 @@ services:
   # ── Application Services ─────────────────────────────────────────────────────
   case-engine:
     build:
-      context: ../services/case-engine
+      context: ..
+      dockerfile: services/case-engine/Dockerfile
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     environment:
       ENVIRONMENT: production
@@ -140,12 +199,9 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS in .env}
       INVITE_TOKEN: ${INVITE_TOKEN:-}
       ALLOWED_WEBHOOK_DOMAINS: ${ALLOWED_WEBHOOK_DOMAINS:-}
-      PYTHONPATH: /shared:/app
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -166,7 +222,16 @@ services:
 
   case-engine-worker:
     build:
-      context: ../services/case-engine
+      context: ..
+      dockerfile: services/case-engine/Dockerfile
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     environment:
       ENVIRONMENT: production
@@ -177,12 +242,9 @@ services:
       EVIDENCE_REGISTRY_ADDRESS: ${EVIDENCE_REGISTRY_ADDRESS:-}
       PINATA_API_KEY: ${PINATA_API_KEY:-}
       PINATA_SECRET_KEY: ${PINATA_SECRET_KEY:-}
-      PYTHONPATH: /shared:/app
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
     depends_on:
       redis:
         condition: service_healthy
@@ -192,7 +254,16 @@ services:
 
   voiceguard:
     build:
-      context: ../services/voiceguard
+      context: ..
+      dockerfile: services/voiceguard/Dockerfile
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     environment:
       ENVIRONMENT: production
@@ -203,12 +274,9 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS in .env}
-      PYTHONPATH: /shared:/app
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
     depends_on:
       redis:
         condition: service_healthy
@@ -225,7 +293,16 @@ services:
 
   chaineye:
     build:
-      context: ../services/chaineye
+      context: ..
+      dockerfile: services/chaineye/Dockerfile
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     environment:
       ENVIRONMENT: production
@@ -238,12 +315,9 @@ services:
       BLOCKSTREAM_API_URL: ${BLOCKSTREAM_API_URL:-https://blockstream.info/api}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS in .env}
-      PYTHONPATH: /shared:/app
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
     depends_on:
       neo4j:
         condition: service_healthy
@@ -257,7 +331,16 @@ services:
 
   shadowtrace:
     build:
-      context: ../services/shadowtrace
+      context: ..
+      dockerfile: services/shadowtrace/Dockerfile
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     environment:
       ENVIRONMENT: production
@@ -268,12 +351,9 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS in .env}
-      PYTHONPATH: /shared:/app
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
     depends_on:
       neo4j:
         condition: service_healthy
@@ -285,10 +365,18 @@ services:
       timeout: 5s
       retries: 3
 
-  # ── Next.js Frontend ─────────────────────────────────────────────────────────
+  # ── Next.js Frontend (no host port exposure — fronted by Nginx only) ───────
   frontend:
     build:
       context: ../frontend
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     environment:
       NODE_ENV: production
@@ -296,8 +384,6 @@ services:
       NEXT_PUBLIC_VOICEGUARD_URL: /api/voice
       NEXT_PUBLIC_CHAINEYE_URL: /api/chain
       NEXT_PUBLIC_SHADOWTRACE_URL: /api/shadow
-    ports:
-      - "3000:3000"
     networks:
       - app_tier
     depends_on:
@@ -306,7 +392,19 @@ services:
 
   # ── Hardened Nginx Reverse Proxy (TLS Termination & Gateway) ─────────────────
   nginx:
-    image: nginx:1.25-alpine
+    image: nginx:1.25-alpine@sha256:516475cc129da42866742567714ddc681e5eed7b9ee0b9e9c015e464b4221a00
+    user: "101:101"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=80
     restart: unless-stopped
     ports:
       - "80:80"

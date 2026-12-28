@@ -6,7 +6,9 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
+from shared.observability import request_id_ctx
 
 
 class JSONFormatter(logging.Formatter):
@@ -14,11 +16,14 @@ class JSONFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         log_entry = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),
         }
+        req_id = getattr(record, "request_id", None) or request_id_ctx.get()
+        if req_id:
+            log_entry["request_id"] = req_id
         if record.exc_info:
             log_entry["exception"] = self.formatException(record.exc_info)
         # Include extra custom attributes

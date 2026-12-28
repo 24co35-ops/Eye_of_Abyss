@@ -10,32 +10,26 @@ import asyncio
 import hashlib
 import logging
 import os
-import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Optional
+from datetime import UTC, datetime
 
 import httpx
 
-try:
-    from services.chaineye.attribution.vasp_registry import get_vasp_attribution
-except ImportError:
-    from attribution.vasp_registry import get_vasp_attribution
+from shared.bounded_store import JobStore
 
 logger = logging.getLogger("chaineye.explorer")
 
-ETHERSCAN_API_KEY = os.getenv("ETHERSCAN_API_KEY", "")
-ALCHEMY_API_KEY   = os.getenv("ALCHEMY_API_KEY", "")
-BLOCKSTREAM_API_KEY = os.getenv("BLOCKSTREAM_API_KEY", "")
+
+class ProviderUnavailable(RuntimeError):
+    """Raised when an upstream blockchain explorer API is unconfigured or unreachable."""
+
 
 BLOCKSTREAM_BASE  = "https://blockstream.info/api"
 ETHERSCAN_BASE    = "https://api.etherscan.io/api"
-ALCHEMY_ETH_BASE  = f"https://eth-mainnet.g.alchemy.com/v2/{ALCHEMY_API_KEY}" if ALCHEMY_API_KEY else ""
-ALCHEMY_POLYGON_BASE = f"https://polygon-mainnet.g.alchemy.com/v2/{ALCHEMY_API_KEY}" if ALCHEMY_API_KEY else ""
 
-# ── In-memory TTL Cache (5 minutes) & Rate Limiting ──────────────────────────
-_CACHE: dict[str, tuple[float, list[TransactionRecord]]] = {}
+# ── Bounded TTL Cache (5 minutes) & Rate Limiting ─────────────────────────────
 _CACHE_TTL = 300  # 5 minutes
+_CACHE = JobStore(ttl_seconds=_CACHE_TTL, max_entries=1000, max_bytes=64 * 1024 * 1024)
 _SEMAPHORE = asyncio.Semaphore(10)  # Max 10 concurrent requests to protect rate limits
 
 
@@ -66,35 +60,46 @@ def detect_chain(address: str) -> str:
 
 async def fetch_address_transactions(
     address: str,
-    chain: Optional[str] = None,
+    chain: str | None = None,
     depth: int = 3,
     max_tx: int = 50,
-    http_client: Optional[httpx.AsyncClient] = None,
+    http_client: httpx.AsyncClient | None = None,
+    allow_simulated: bool = False,
 ) -> list[TransactionRecord]:
-    """
-    Fetches transaction history for an address across multi-hop paths.
-    Uses multi-hop BFS with TTL caching, rate limiting, and graceful fallback.
+    """Fetch transaction history for an address across multi-hop paths.
+
+    Fails closed with ProviderUnavailable unless allow_simulated=True is explicitly requested.
     """
     target_chain = chain or detect_chain(address)
-    cache_key = f"{address}_{target_chain}_{depth}_{max_tx}"
+    cache_key = f"{address}_{target_chain}_{depth}_{max_tx}_sim={allow_simulated}"
 
-    # 1. Check TTL cache
-    now_ts = time.time()
-    if cache_key in _CACHE:
-        cached_ts, cached_txs = _CACHE[cache_key]
-        if now_ts - cached_ts < _CACHE_TTL:
-            logger.info("Serving transaction trace for %s from cache (%d txs)", address, len(cached_txs))
-            return cached_txs
+    # 1. Check bounded TTL cache
+    cached_txs = _CACHE.get(cache_key)
+    if cached_txs is not None:
+        logger.info("Serving transaction trace for %s from cache (%d txs)", address, len(cached_txs))
+        return cached_txs
+
+    alchemy_key = os.getenv("ALCHEMY_API_KEY", "").strip()
+    etherscan_key = os.getenv("ETHERSCAN_API_KEY", "").strip()
+
+    if target_chain in ("ethereum", "polygon") and not alchemy_key and not etherscan_key:
+        if not allow_simulated:
+            raise ProviderUnavailable(
+                f"No EVM chain provider configured for {target_chain} (set ALCHEMY_API_KEY or ETHERSCAN_API_KEY)"
+            )
+        mock_txs = generate_mock_trace_flow(address, target_chain, depth=depth)
+        _CACHE.set(cache_key, mock_txs)
+        return mock_txs
 
     client = http_client or httpx.AsyncClient(timeout=15.0)
     records: list[TransactionRecord] = []
+    provider_error: Exception | None = None
 
     try:
         async with _SEMAPHORE:
-            # Multi-hop BFS expansion
-            visited_addresses = set()
+            visited_addresses: set[str] = set()
             queue = [(address.strip().lower(), 0)]
-            
+
             while queue and len(visited_addresses) < (depth * 4):
                 current_addr, current_hop = queue.pop(0)
                 if current_addr in visited_addresses or current_hop >= depth:
@@ -105,21 +110,22 @@ async def fetch_address_transactions(
                 if target_chain == "bitcoin":
                     hop_txs = await _fetch_blockstream_btc(current_addr, max_tx=max_tx // (current_hop + 1), client=client)
                 elif target_chain in ("ethereum", "polygon"):
-                    # Try Alchemy first if key is configured, else Etherscan
-                    if ALCHEMY_API_KEY:
-                        hop_txs = await _fetch_alchemy_evm(current_addr, target_chain, max_tx=max_tx // (current_hop + 1), client=client)
-                    if not hop_txs and ETHERSCAN_API_KEY:
-                        hop_txs = await _fetch_etherscan_evm(current_addr, target_chain, max_tx=max_tx // (current_hop + 1), client=client)
+                    if alchemy_key:
+                        hop_txs = await _fetch_alchemy_evm(
+                            current_addr, target_chain, max_tx=max_tx // (current_hop + 1), client=client, api_key=alchemy_key
+                        )
+                    if not hop_txs and etherscan_key:
+                        hop_txs = await _fetch_etherscan_evm(
+                            current_addr, target_chain, max_tx=max_tx // (current_hop + 1), client=client, api_key=etherscan_key
+                        )
 
                 for tx in hop_txs:
                     records.append(tx)
-                    # Enqueue next hop destinations
                     next_addr = tx.to_address.lower() if tx.from_address.lower() == current_addr else tx.from_address.lower()
                     if next_addr not in visited_addresses and current_hop + 1 < depth:
                         queue.append((next_addr, current_hop + 1))
 
             if records:
-                # Deduplicate by tx_hash + to_address
                 seen = set()
                 deduped = []
                 for r in records:
@@ -127,18 +133,22 @@ async def fetch_address_transactions(
                     if k not in seen:
                         seen.add(k)
                         deduped.append(r)
-                _CACHE[cache_key] = (now_ts, deduped)
+                _CACHE.set(cache_key, deduped)
                 return deduped
 
     except Exception as e:
-        logger.warning(f"Live blockchain API error for {address} on {target_chain}: {e}. Falling back to simulation.")
+        provider_error = e
+        logger.warning("Live blockchain API error for %s on %s: %s", address, target_chain, e)
     finally:
         if http_client is None:
             await client.aclose()
 
-    # Deterministic synthetic multi-hop trace generation fallback
+    if not allow_simulated:
+        detail = f"Live provider failed: {provider_error}" if provider_error else f"No live transactions returned for {address} on {target_chain}"
+        raise ProviderUnavailable(detail)
+
     mock_txs = generate_mock_trace_flow(address, target_chain, depth=depth)
-    _CACHE[cache_key] = (now_ts, mock_txs)
+    _CACHE.set(cache_key, mock_txs)
     return mock_txs
 
 
@@ -147,10 +157,11 @@ async def _fetch_blockstream_btc(
 ) -> list[TransactionRecord]:
     """Fetch Bitcoin transactions from Blockstream.info API."""
     url = f"{BLOCKSTREAM_BASE}/address/{address}/txs"
-    headers = {"Authorization": f"Bearer {BLOCKSTREAM_API_KEY}"} if BLOCKSTREAM_API_KEY else {}
+    btc_key = os.getenv("BLOCKSTREAM_API_KEY", "").strip()
+    headers = {"Authorization": f"Bearer {btc_key}"} if btc_key else {}
     resp = await client.get(url, headers=headers)
     if resp.status_code != 200:
-        return []
+        raise ProviderUnavailable(f"Blockstream returned HTTP {resp.status_code}")
 
     raw_txs = resp.json()[:max_tx]
     records: list[TransactionRecord] = []
@@ -160,7 +171,7 @@ async def _fetch_blockstream_btc(
         tx_hash = tx.get("txid", "")
         status = tx.get("status", {})
         block_time = status.get("block_time")
-        ts = datetime.fromtimestamp(block_time, tz=timezone.utc) if block_time else datetime.now(timezone.utc)
+        ts = datetime.fromtimestamp(block_time, tz=UTC) if block_time else datetime.now(UTC)
         block_num = status.get("block_height", 0)
 
         # Extract all input addresses for co-spend analysis
@@ -196,13 +207,14 @@ async def _fetch_blockstream_btc(
 
 
 async def _fetch_etherscan_evm(
-    address: str, chain: str, max_tx: int, client: httpx.AsyncClient
+    address: str, chain: str, max_tx: int, client: httpx.AsyncClient, api_key: str = ""
 ) -> list[TransactionRecord]:
     """Fetch EVM transactions from Etherscan API."""
-    url = f"{ETHERSCAN_BASE}?module=account&action=txlist&address={address}&startblock=0&endblock=99999999&page=1&offset={max_tx}&sort=desc&apikey={ETHERSCAN_API_KEY}"
+    key = api_key or os.getenv("ETHERSCAN_API_KEY", "").strip()
+    url = f"{ETHERSCAN_BASE}?module=account&action=txlist&address={address}&startblock=0&endblock=99999999&page=1&offset={max_tx}&sort=desc&apikey={key}"
     resp = await client.get(url)
     if resp.status_code != 200:
-        return []
+        raise ProviderUnavailable(f"Etherscan returned HTTP {resp.status_code}")
 
     data = resp.json()
     if data.get("status") != "1" or not isinstance(data.get("result"), list):
@@ -218,7 +230,7 @@ async def _fetch_etherscan_evm(
         value_wei = int(item.get("value", 0))
         eth_val = value_wei / 1e18
         ts_int = int(item.get("timeStamp", 0))
-        ts = datetime.fromtimestamp(ts_int, tz=timezone.utc) if ts_int else datetime.now(timezone.utc)
+        ts = datetime.fromtimestamp(ts_int, tz=UTC) if ts_int else datetime.now(UTC)
         block_num = int(item.get("blockNumber", 0))
 
         records.append(
@@ -239,12 +251,13 @@ async def _fetch_etherscan_evm(
 
 
 async def _fetch_alchemy_evm(
-    address: str, chain: str, max_tx: int, client: httpx.AsyncClient
+    address: str, chain: str, max_tx: int, client: httpx.AsyncClient, api_key: str = ""
 ) -> list[TransactionRecord]:
     """Fetch EVM asset transfers from Alchemy JSON-RPC API."""
-    endpoint = ALCHEMY_ETH_BASE if chain == "ethereum" else ALCHEMY_POLYGON_BASE
-    if not endpoint:
+    key = api_key or os.getenv("ALCHEMY_API_KEY", "").strip()
+    if not key:
         return []
+    endpoint = f"https://{'eth-mainnet' if chain == 'ethereum' else 'polygon-mainnet'}.g.alchemy.com/v2/{key}"
 
     payload = {
         "jsonrpc": "2.0",
@@ -281,7 +294,7 @@ async def _fetch_alchemy_evm(
                 amount=val,
                 amount_usd=val * unit_price,
                 token=raw_token,
-                timestamp=datetime.now(timezone.utc),
+                timestamp=datetime.now(UTC),
                 chain=chain,
                 block_number=int(t.get("blockNum", "0x0"), 16),
             )
@@ -298,7 +311,7 @@ def generate_mock_trace_flow(root_address: str, chain: str = "ethereum", depth: 
     seed = int(hashlib.sha256(root_address.encode()).hexdigest()[:8], 16)
     records: list[TransactionRecord] = []
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     unit_token = "BTC" if chain == "bitcoin" else "ETH"
     unit_price = 65000.0 if chain == "bitcoin" else 3500.0
 

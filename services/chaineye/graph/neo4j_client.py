@@ -7,19 +7,12 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 from services.chaineye.graph.clustering import WalletCluster
 from services.chaineye.graph.explorer import TransactionRecord
-
-try:
-    from shared.runtime_config import is_production, validate_secret
-except ImportError:
-    try:
-        from runtime_config import is_production, validate_secret
-    except ImportError:
-        def is_production() -> bool: return False
-        def validate_secret(name, val, min_length=12, required=True): return val or ""
+from shared.runtime_config import is_production, validate_secret
 
 logger = logging.getLogger("chaineye.neo4j")
 
@@ -62,7 +55,7 @@ class Neo4jGraphClient:
         root_address: str,
         transactions: Sequence[TransactionRecord],
         clusters: dict[str, WalletCluster],
-        actor_id: Optional[str] = None,
+        actor_id: str | None = None,
     ) -> bool:
         """
         Persists wallet nodes, transaction edges, and clusters into Neo4j graph.

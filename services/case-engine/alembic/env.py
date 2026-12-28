@@ -4,16 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 from logging.config import fileConfig
 
 from alembic import context
+from services.case_engine.db import Base
 from sqlalchemy.ext.asyncio import create_async_engine
-
-# Make db.py importable
-sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-
-from db import Base  # noqa: E402 — pulls in all mapped models
 
 config = context.config
 if config.config_file_name:

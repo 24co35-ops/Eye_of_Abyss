@@ -26,6 +26,7 @@ export default function ChainEyeInvestigationView() {
   const [suspectAddress, setSuspectAddress] = useState("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2");
   const [inputAddress, setInputAddress] = useState("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2");
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [freezeError, setFreezeError] = useState<string | null>(null);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -426,15 +427,23 @@ export default function ChainEyeInvestigationView() {
                 Cancel
               </button>
               <button
-                onClick={() => {
-                  alert("Freeze Notice dispatched to VASP compliance liaison webhook.");
-                  setIsFreezeDraftOpen(false);
+                onClick={async () => {
+                  try {
+                    setFreezeError(null);
+                    await api.cases.downloadFreeze(suspectAddress || "active", "json");
+                    setIsFreezeDraftOpen(false);
+                  } catch (err: any) {
+                    setFreezeError(err?.message || "Failed to generate freeze request");
+                  }
                 }}
                 className="px-3 py-1.5 rounded-[4px] bg-gaze hover:bg-gaze/90 text-abyss font-semibold text-xs font-mono"
               >
-                Transmit Order to Binance Liaison
+                Download Freeze Request
               </button>
             </div>
+            {freezeError && (
+              <div className="text-xs font-mono text-red-300 mt-1">{freezeError}</div>
+            )}
           </div>
         </div>
       )}

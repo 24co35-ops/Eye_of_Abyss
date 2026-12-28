@@ -7,9 +7,10 @@ endpoints, schemas, and health checks without modifying Case Engine core.
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
-from typing import Any, Literal
+from datetime import UTC, datetime
+from typing import Any
 from urllib.request import Request, urlopen
+
 from pydantic import BaseModel, Field
 
 from shared.logging_config import setup_logger
@@ -28,7 +29,7 @@ class ModuleManifest(BaseModel):
     icon: str = Field(default="Shield", description="Lucide icon name or emoji")
     capabilities: list[str] = Field(default_factory=list)
     accepted_input_types: list[str] = Field(default_factory=list)  # e.g. ["audio/wav", "crypto/tx", "text/plain"]
-    registered_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    registered_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     is_active: bool = True
 
 

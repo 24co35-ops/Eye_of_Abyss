@@ -11,73 +11,60 @@ Design-doc §2.2 & PRD §4.2:
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
-import json
-import logging
-import os
-import sys
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-# Ensure shared package and local modules are importable
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "shared")))
-sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
-
-try:
-    from shared.schemas import Artifact, CriminalActorProfile, EvidenceObject, ModuleEvidence
-except ImportError:
-    from schemas import Artifact, CriminalActorProfile, EvidenceObject, ModuleEvidence  # type: ignore
-
-from stylometry.features import (
-    FINGERPRINT_DIM,
-    cosine_similarity,
-    extract_fingerprint,
-    lexical_features,
-    syntactic_features,
-)
-from stylometry.vectorstore import (
-    get_actor,
-    get_all_actors,
-    knn_search,
-    store_size,
-    upsert_actor,
-)
-from temporal.analysis import temporal_profile
-from network.graph import (
-    add_actor_edge,
-    add_actor_node,
-    export_cytoscape_json,
-    export_graphml,
-    get_actor_neighbors,
-)
-from corpus import (
+from services.shadowtrace.corpus import (
+    _actor_profiles,
     add_sample_to_actor,
     get_actor_profile,
     get_all_profiles,
     load_synthetic_corpus,
 )
+from services.shadowtrace.network.graph import (
+    add_actor_node,
+    export_cytoscape_json,
+    export_graphml,
+)
+from shared.auth import Role, TokenPayload, get_current_user, require_role
+from services.shadowtrace.stylometry.features import (
+    FINGERPRINT_DIM,
+    active_vector_spec,
+    extract_fingerprint,
+    lexical_features,
+    syntactic_features,
+)
+from services.shadowtrace.stylometry.vectorstore import _store as _vector_store
+from services.shadowtrace.stylometry.vectorstore import (
+    get_actor,
+    knn_search,
+    store_size,
+    upsert_actor,
+)
+from services.shadowtrace.temporal.analysis import (
+    build_activity_histogram,
+    infer_timezone,
+    temporal_profile,
+)
+from shared.canonical import CANONICALIZATION_VERSION, canonical_sha256
+from shared.logging_config import setup_logger
+from shared.middleware import (
+    RateLimitMiddleware,
+    RequestBodyLimitMiddleware,
+    RequestLoggingMiddleware,
+    SecurityHeadersMiddleware,
+)
+from shared.observability import ServiceMetrics
+from shared.provenance import Provenance
+from shared.runtime_config import cors_origins, docs_kwargs
+from shared.schemas import Artifact, CriminalActorProfile, EvidenceObject
 
-try:
-    from shared.logging_config import setup_logger
-    from shared.middleware import SecurityHeadersMiddleware, RequestBodyLimitMiddleware, RateLimitMiddleware, RequestLoggingMiddleware
-    from shared.runtime_config import cors_origins, docs_kwargs
-    logger = setup_logger("shadowtrace")
-except Exception:
-    logging.basicConfig(level=logging.INFO)
-    logger = logging.getLogger("shadowtrace")
-    SecurityHeadersMiddleware = None
-    RequestBodyLimitMiddleware = None
-    RateLimitMiddleware = None
-    RequestLoggingMiddleware = None
-    cors_origins = lambda: ["http://localhost:3000"]
-    docs_kwargs = lambda: {}
+logger = setup_logger("shadowtrace")
 
 
 # ── Lifespan Context Manager ──────────────────────────────────────────────────
@@ -101,12 +88,16 @@ app = FastAPI(
     **docs_kwargs(),
 )
 
+_metrics = ServiceMetrics("shadowtrace")
+_metrics.register_store("actor_profiles", _actor_profiles)
+_metrics.register_store("vector_store", _vector_store)
+
 if SecurityHeadersMiddleware:
     app.add_middleware(SecurityHeadersMiddleware)
     if RequestBodyLimitMiddleware:
         app.add_middleware(RequestBodyLimitMiddleware)
     app.add_middleware(RateLimitMiddleware)
-    app.add_middleware(RequestLoggingMiddleware)
+    app.add_middleware(RequestLoggingMiddleware, metrics=_metrics)
 
 app.add_middleware(
     CORSMiddleware,
@@ -116,9 +107,8 @@ app.add_middleware(
     allow_credentials=True,
 )
 
-# Auth — JWT required on analysis endpoints
-from auth import Role, TokenPayload, get_current_user, require_role  # noqa: E402
 CurrentUser = Annotated[TokenPayload, Depends(get_current_user)]
+InvestigatorUser = Annotated[TokenPayload, Depends(require_role(Role.INVESTIGATOR, Role.SUPERVISOR, Role.OWNER))]
 
 
 @app.get("/ready", tags=["ops"])
@@ -137,50 +127,48 @@ def ready():
 
 class FingerprintRequest(BaseModel):
     text: str = Field(..., min_length=1, description="Raw text sample to fingerprint")
-    actor_id: Optional[str] = Field(None, description="Optional actor identifier to link")
-    handle: Optional[str] = Field(None, description="Optional handle/alias")
-    platform: Optional[str] = Field(None, description="Source platform (telegram, dread, etc.)")
+    actor_id: str | None = Field(None, description="Optional actor identifier to link")
+    handle: str | None = Field(None, description="Optional handle/alias")
+    platform: str | None = Field(None, description="Source platform (telegram, dread, etc.)")
 
 
 class FingerprintResponse(BaseModel):
     fingerprint_id: str
     vector_dim: int
-    vector: List[float]
-    lexical_features: Dict[str, float]
-    syntactic_features: Dict[str, Any]
+    vector: list[float]
+    lexical_features: dict[str, float]
+    syntactic_features: dict[str, Any]
     status: str = "computed"
 
 
 class AttributeRequest(BaseModel):
     text: str = Field(..., min_length=1, description="Unknown text sample to attribute")
-    case_id: Optional[str] = Field(None, description="Case ID for EvidenceObject attachment")
-    officer_id: Optional[str] = Field("INVESTIGATOR_ST_01", description="Investigating officer ID")
-    timestamps: Optional[List[Union[str, int, float]]] = Field(
+    case_id: str | None = Field(None, description="Case ID for EvidenceObject attachment")
+    officer_id: str | None = Field("INVESTIGATOR_ST_01", description="Investigating officer ID")
+    timestamps: list[str | int | float] | None = Field(
         None, description="Optional posting timestamps for temporal / timezone analysis"
     )
-    k: Optional[int] = Field(5, description="Number of top matches to return")
+    k: int | None = Field(5, description="Number of top matches to return")
 
 
 class CreateActorRequest(BaseModel):
-    actor: Optional[CriminalActorProfile] = None
-    archetype: Optional[str] = "investment_fraudster"
-    handles: List[str] = Field(default_factory=list)
-    platforms: List[str] = Field(default_factory=list)
+    actor: CriminalActorProfile | None = None
+    archetype: str | None = "investment_fraudster"
+    handles: list[str] = Field(default_factory=list)
+    platforms: list[str] = Field(default_factory=list)
     timezone: str = "UTC"
-    active_hours: List[int] = Field(default_factory=list)
-    wallet_addresses: List[str] = Field(default_factory=list)
-    text_sample: Optional[str] = None
-
-
-# ── Helper Functions ──────────────────────────────────────────────────────────
-
-def _compute_sha256(data: dict) -> str:
-    """Compute deterministic SHA-256 hash of a dictionary."""
-    encoded = json.dumps(data, sort_keys=True, default=str).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    active_hours: list[int] = Field(default_factory=list)
+    wallet_addresses: list[str] = Field(default_factory=list)
+    text_sample: str | None = None
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
+
+@app.get("/metrics", tags=["ops"])
+def metrics():
+    """Return service latency, queue depth, store bounds, and error telemetry."""
+    return _metrics.snapshot()
+
 
 @app.get("/health", tags=["ops"])
 def health():
@@ -194,7 +182,7 @@ def health():
 
 
 @app.post("/fingerprint", response_model=FingerprintResponse, tags=["attribution"])
-async def fingerprint_text(req: FingerprintRequest):
+async def fingerprint_text(req: FingerprintRequest, user: InvestigatorUser):
     """Extract full stylometric fingerprint from raw text."""
     if not req.text.strip():
         raise HTTPException(status_code=422, detail="Text cannot be empty")
@@ -244,7 +232,7 @@ async def fingerprint_text(req: FingerprintRequest):
 
 
 @app.post("/attribute", tags=["attribution"])
-async def attribute_actor(req: AttributeRequest):
+async def attribute_actor(req: AttributeRequest, user: InvestigatorUser):
     """Attribute unknown text to known actor clusters and generate an EvidenceObject."""
     if not req.text.strip():
         raise HTTPException(status_code=422, detail="Text cannot be empty")
@@ -273,31 +261,31 @@ async def attribute_actor(req: AttributeRequest):
             "sample_count": 0,
         }
 
-    # 4. Determine attribution outcome & confidence
+    # 4. Determine attribution outcome honestly (heuristic k-NN similarity, confidence=None)
     if top_matches:
         top_match = top_matches[0]
-        confidence = float(top_match["similarity"])
+        top_similarity = float(top_match["similarity"])
         matched_actor_id = top_match["actor_id"]
         matched_handle = top_match["handle"]
         archetype = top_match.get("metadata", {}).get("archetype", "unknown")
     else:
         top_match = None
-        confidence = 0.0
+        top_similarity = 0.0
         matched_actor_id = None
         matched_handle = "unattributed"
         archetype = "unknown"
 
-    if confidence >= 0.75:
-        verdict_code = "ATTRIBUTED"
-        confidence_tier: Literal["high", "medium", "low"] = "high" if confidence >= 0.85 else "medium"
-        verdict = f"Actor attributed to known cluster: {matched_handle} ({archetype})"
-    else:
-        verdict_code = "UNATTRIBUTED"
-        confidence_tier = "low"
-        verdict = "Text sample does not match any known actor cluster with high confidence"
+    verdict_code = "HEURISTIC_NEAREST_CLUSTER" if top_similarity >= 0.75 else "UNATTRIBUTED"
+    confidence: float | None = None
+    confidence_tier: Literal["high", "medium", "low", "unknown"] = "unknown"
+    verdict = (
+        f"[HEURISTIC] Nearest corpus cluster: {matched_handle} ({archetype}, cosine={top_similarity:.3f}) — uncalibrated without trained verifier"
+        if top_matches
+        else "[HEURISTIC] Text sample does not match any known actor cluster"
+    )
 
     # 5. Build EvidenceObject
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.UTC)
     try:
         case_uuid = uuid.UUID(req.case_id) if req.case_id else uuid.uuid4()
     except ValueError:
@@ -305,15 +293,18 @@ async def attribute_actor(req: AttributeRequest):
 
     evidence_id = uuid.uuid4()
     officer_id = req.officer_id or "INVESTIGATOR_ST_01"
+    vector_spec = active_vector_spec()
 
     evidence_payload = {
         "matched_actor_id": matched_actor_id,
         "matched_handle": matched_handle,
         "archetype": archetype,
+        "top_similarity": round(top_similarity, 4),
         "top_matches": top_matches,
         "timezone_estimate": temporal_res["timezone_estimate"],
         "temporal_profile": temporal_res,
         "fingerprint_dim": FINGERPRINT_DIM,
+        "vector_spec": vector_spec,
         "text_sample_snippet": req.text[:120],
     }
 
@@ -333,23 +324,33 @@ async def attribute_actor(req: AttributeRequest):
         created_by=officer_id,
         verdict=verdict,
         verdict_code=verdict_code,
-        confidence=round(confidence, 4),
+        confidence=confidence,
         confidence_tier=confidence_tier,
         payload=evidence_payload,
+        provenance=Provenance(
+            mode="heuristic",
+            provider="shadowtrace.stylometry",
+            model_id=vector_spec,
+            model_hash="none",
+            canonicalization_version=CANONICALIZATION_VERSION,
+            tool_version="1.0.0",
+        ),
+        canonicalization_version=CANONICALIZATION_VERSION,
         artifacts=artifacts,
         submitted_by=officer_id,
         submitted_at=now,
     )
 
     ev_dict = ev_obj.model_dump(mode="json")
-    ev_dict["hash_sha256"] = _compute_sha256(ev_dict)
+    ev_dict["hash_sha256"] = canonical_sha256(ev_dict)
 
     return {
         "status": "success",
         "matched_actor_id": matched_actor_id,
         "handle": matched_handle,
         "archetype": archetype,
-        "confidence": round(confidence, 4),
+        "similarity": round(top_similarity, 4),
+        "confidence": None,
         "confidence_tier": confidence_tier,
         "verdict": verdict,
         "verdict_code": verdict_code,
@@ -361,7 +362,7 @@ async def attribute_actor(req: AttributeRequest):
 
 
 @app.get("/actors/{actor_id}", tags=["attribution"])
-async def get_actor_by_id(actor_id: str):
+async def get_actor_by_id(actor_id: str, user: CurrentUser):
     """Retrieve full criminal actor profile by actor_id."""
     profile = get_actor_profile(actor_id)
     if profile:
@@ -385,7 +386,7 @@ async def get_actor_by_id(actor_id: str):
 
 
 @app.post("/actors", tags=["attribution"])
-async def create_or_update_actor(req: CreateActorRequest):
+async def create_or_update_actor(req: CreateActorRequest, user: InvestigatorUser):
     """Register a new criminal actor profile and compute initial fingerprint."""
     if req.actor:
         profile = req.actor
@@ -444,14 +445,14 @@ class AddSampleRequest(BaseModel):
 
 
 class CrossSignalRequest(BaseModel):
-    case_id: Optional[str] = None
-    wallet_timestamps: Optional[List[Union[str, int, float]]] = None
-    forum_timestamps: Optional[List[Union[str, int, float]]] = None
-    wallet_address: Optional[str] = None
+    case_id: str | None = None
+    wallet_timestamps: list[str | int | float] | None = None
+    forum_timestamps: list[str | int | float] | None = None
+    wallet_address: str | None = None
 
 
 @app.post("/actors/{actor_id}/samples", tags=["attribution"])
-async def add_actor_sample(actor_id: str, req: AddSampleRequest):
+async def add_actor_sample(actor_id: str, req: AddSampleRequest, user: InvestigatorUser):
     """Add a new text sample to a known actor profile, re-indexing their fingerprint & network graph."""
     try:
         res = add_sample_to_actor(actor_id, req.text)
@@ -463,17 +464,31 @@ async def add_actor_sample(actor_id: str, req: AddSampleRequest):
 
 
 @app.get("/cross-signals/{case_id}", tags=["attribution"])
+async def get_cross_module_signals(
+    user: CurrentUser,
+    case_id: str | None = None,
+):
+    return await _compute_cross_signals(case_id=case_id, req=None)
+
+
 @app.post("/cross-signals", tags=["attribution"])
 async def detect_cross_module_signals(
-    case_id: Optional[str] = None,
-    req: Optional[CrossSignalRequest] = None,
+    user: InvestigatorUser,
+    case_id: str | None = None,
+    req: CrossSignalRequest | None = None,
+):
+    return await _compute_cross_signals(case_id=case_id, req=req)
+
+
+async def _compute_cross_signals(
+    case_id: str | None = None,
+    req: CrossSignalRequest | None = None,
 ):
     """
     Detects cross-module behavioral signals between ShadowTrace (forum posting) and ChainEye (crypto transactions).
     Compares 24-hour UTC activity distributions, timezone alignment, and operational periods.
     """
     import numpy as np
-    from temporal.analysis import build_activity_histogram, infer_timezone
 
     # Synthetic realistic timestamps if not explicitly supplied
     # Default: peak activity in IST / UTC+5:30 (hours 1-4 and 21-23 UTC)
@@ -520,6 +535,7 @@ async def detect_cross_module_signals(
 
 @app.get("/graph/export", tags=["attribution"])
 async def export_actor_graph(
+    user: CurrentUser,
     format: Literal["cytoscape", "graphml"] = Query("cytoscape", description="Export format")
 ):
     """Export the actor correlation network as Cytoscape JSON or GraphML XML."""

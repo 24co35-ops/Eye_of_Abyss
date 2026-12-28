@@ -50,7 +50,21 @@ def _row_to_case_file(row: EOACase, evidence_rows: list[EOAEvidence] | None = No
 
 
 def _row_to_evidence(row: EOAEvidence) -> EvidenceObject:
+    from shared.provenance import Provenance
+
     artifacts = [Artifact(**a) if isinstance(a, dict) else a for a in (row.artifacts or [])]
+    payload_dict = dict(row.payload or {})
+    raw_prov = payload_dict.get("_provenance")
+    prov = (
+        Provenance(**raw_prov)
+        if isinstance(raw_prov, dict)
+        else Provenance(
+            mode="heuristic",
+            provider=f"eoa.{row.module_id}",
+            model_id="local-store",
+            model_hash="none",
+        )
+    )
     return EvidenceObject(
         evidence_id=row.evidence_id,
         case_id=row.case_id,
@@ -61,7 +75,8 @@ def _row_to_evidence(row: EOAEvidence) -> EvidenceObject:
         verdict_code=row.verdict_code,
         confidence=row.confidence,
         confidence_tier=row.confidence_tier,  # type: ignore[arg-type]
-        payload=dict(row.payload or {}),
+        payload=payload_dict,
+        provenance=prov,
         artifacts=artifacts,
         submitted_by=row.submitted_by,
         submitted_at=row.submitted_at,
@@ -339,7 +354,7 @@ class SQLStorageBackend(StorageBackend):
                     created_by=ev_copy.created_by,
                     verdict=ev_copy.verdict,
                     verdict_code=ev_copy.verdict_code,
-                    confidence=float(ev_copy.confidence),
+                    confidence=float(ev_copy.confidence) if ev_copy.confidence is not None else None,
                     confidence_tier=ev_copy.confidence_tier,
                     payload=ev_copy.payload or {},
                     artifacts=[a.model_dump(mode="json") for a in ev_copy.artifacts],

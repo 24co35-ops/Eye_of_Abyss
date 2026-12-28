@@ -2,20 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import sys
-from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(_ROOT))
-sys.path.insert(0, str(_ROOT / "shared"))
-sys.path.insert(0, str(_ROOT / "services" / "case-engine"))
-
-from anchoring.anchor import (
+from services.case_engine.anchoring.anchor import (
+    AnchorUnavailable,
+    anchor_evidence_onchain,
     compute_evidence_hash,
     serialize_canonical_json,
-    anchor_evidence_onchain,
     verify_evidence_onchain,
 )
 
@@ -44,16 +37,19 @@ def run_anchor_test() -> bool:
     assert ev_hash_hex.startswith("0x")
     assert len(ev_hash_hex) == 66
 
-    # 3. Test on-chain anchor submission (with mock fallback if live credentials omitted)
+    # 3. Test on-chain anchor submission (fails closed if RPC/key/contract omitted)
     mock_cid = "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco"
-    tx_hash = anchor_evidence_onchain(
-        evidence_hash_hex=ev_hash_hex,
-        case_id="EOA-2026-0035",
-        module_id="voiceguard",
-        ipfs_cid=mock_cid,
-    )
-    print(f"  [+] Polygon Anchor TX: {tx_hash}")
-    assert tx_hash.startswith("0x")
+    try:
+        tx_hash = anchor_evidence_onchain(
+            evidence_hash_hex=ev_hash_hex,
+            case_id="EOA-2026-0035",
+            module_id="voiceguard",
+            ipfs_cid=mock_cid,
+        )
+        print(f"  [+] Polygon Anchor TX: {tx_hash}")
+        assert tx_hash.startswith("0x")
+    except AnchorUnavailable as exc:
+        print(f"  [+] Anchor correctly failed closed without RPC/keys: {exc}")
 
     # 4. Verify on-chain query response structure
     res = verify_evidence_onchain(ev_hash_hex)

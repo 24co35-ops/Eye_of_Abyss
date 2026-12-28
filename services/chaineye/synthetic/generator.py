@@ -8,16 +8,15 @@ from __future__ import annotations
 
 import hashlib
 import random
-from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from shared.schemas import CriminalActorProfile
 from services.chaineye.graph.explorer import TransactionRecord
+from shared.schemas import CriminalActorProfile
 
 
 def generate_synthetic_actor_flow(
-    actor_profile: Optional[CriminalActorProfile] = None,
+    actor_profile: CriminalActorProfile | None = None,
     chain: str = "ethereum",
     base_volume_usd: float = 75000.0,
 ) -> tuple[CriminalActorProfile, list[TransactionRecord]]:
@@ -51,7 +50,7 @@ def generate_synthetic_actor_flow(
     
     # Generate on-chain transactions aligned with active hours
     records: list[TransactionRecord] = []
-    base_time = datetime.now(timezone.utc) - timedelta(days=7)
+    base_time = datetime.now(UTC) - timedelta(days=7)
     
     # Target destinations
     destinations = [

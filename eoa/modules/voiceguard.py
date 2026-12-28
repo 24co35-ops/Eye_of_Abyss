@@ -10,19 +10,14 @@ import base64
 import json
 import logging
 import os
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 from uuid import UUID, uuid4
 
-_ROOT = Path(__file__).resolve().parents[2]
-_SVC = _ROOT / "services" / "voiceguard"
-for p in [str(_SVC), str(_ROOT / "shared"), str(_ROOT)]:
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
 from eoa.core.interfaces import AnalysisError, EvidenceModule, ModuleInput, compute_canonical_evidence_hash
+from shared.canonical import CANONICALIZATION_VERSION
+from shared.provenance import Provenance
 from shared.schemas import Artifact, EvidenceObject
 
 logger = logging.getLogger("eoa.voiceguard")
@@ -45,7 +40,7 @@ class VoiceGuardModule:
     async def is_ready(self) -> bool:
         if not self._models_loaded:
             try:
-                from inference import load_models
+                from services.voiceguard.inference import load_models
                 loop = asyncio.get_event_loop()
                 await loop.run_in_executor(None, load_models)
                 self._models_loaded = True
@@ -84,8 +79,8 @@ class VoiceGuardModule:
         loop = asyncio.get_event_loop()
 
         def _infer():
-            from inference import aggregate_windows, generate_artifacts, infer_window
-            from preprocessing import preprocess
+            from services.voiceguard.inference import aggregate_windows, generate_artifacts, infer_window
+            from services.voiceguard.preprocessing import preprocess
 
             windows = preprocess(raw_audio, filename)
             if not windows:
@@ -134,7 +129,16 @@ class VoiceGuardModule:
         # 6. Build canonical EvidenceObject
         now = datetime.now(timezone.utc)
         case_uuid = input_data.case_id or uuid4()
-        verdict_str = f"{'Synthetic' if audio_result.verdict == 'synthetic' else 'Real'} voice — {audio_result.artifact_type} ({audio_result.confidence*100:.1f}% conf)"
+        if audio_result.confidence is None:
+            verdict_str = (
+                f"[HEURISTIC] Audio screening result: {audio_result.verdict.upper()} — "
+                f"{audio_result.artifact_type} (no calibrated confidence without trained checkpoint)"
+            )
+        else:
+            verdict_str = (
+                f"{'Synthetic' if audio_result.verdict == 'synthetic' else 'Real'} voice — "
+                f"{audio_result.artifact_type} ({audio_result.confidence * 100:.1f}% conf)"
+            )
 
         payload = {
             "flagged_segments": audio_result.flagged_segments,
@@ -156,6 +160,15 @@ class VoiceGuardModule:
             confidence=audio_result.confidence,
             confidence_tier=audio_result.confidence_tier,
             payload=payload,
+            provenance=Provenance(
+                mode=audio_result.mode,
+                provider=f"voiceguard.{input_data.voice_model}",
+                model_id=audio_result.model_id,
+                model_hash=audio_result.model_hash,
+                canonicalization_version=CANONICALIZATION_VERSION,
+                tool_version="1.0.0",
+            ),
+            canonicalization_version=CANONICALIZATION_VERSION,
             artifacts=artifacts,
             submitted_by=input_data.officer_id,
             submitted_at=now,
@@ -164,3 +177,4 @@ class VoiceGuardModule:
         ev_dict = ev.model_dump(mode="json")
         ev.hash_sha256 = compute_canonical_evidence_hash(ev_dict)
         return ev
+

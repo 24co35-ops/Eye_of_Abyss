@@ -7,10 +7,8 @@ Includes training and fine-tuning support on new labeled forensic data.
 from __future__ import annotations
 
 import logging
-import os
-import pickle
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 
@@ -19,7 +17,7 @@ from services.chaineye.prediction.features import WithdrawalFeatures
 logger = logging.getLogger("chaineye.prediction")
 
 try:
-    from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+    from sklearn.ensemble import RandomForestClassifier
     HAS_SKLEARN = True
 except ImportError:
     HAS_SKLEARN = False
@@ -28,12 +26,13 @@ except ImportError:
 @dataclass
 class WithdrawalPredictionResult:
     predicted_window_utc: str
-    confidence: float
-    hours_until_cashout: float
+    confidence: float | None
+    hours_until_cashout: float | None
     peak_hour_utc: int
     probable_destinations: list[str]
     freeze_urgency: str
     feature_importance: dict[str, float]
+    mode: str = "heuristic"
 
 
 class WithdrawalPredictor:
@@ -95,7 +94,7 @@ class WithdrawalPredictor:
         }
 
     def predict(
-        self, features: WithdrawalFeatures, attributed_vasp: Optional[str] = None
+        self, features: WithdrawalFeatures, attributed_vasp: str | None = None
     ) -> WithdrawalPredictionResult:
         """
         Executes withdrawal window prediction based on extracted features.
@@ -109,60 +108,49 @@ class WithdrawalPredictor:
             features.wallet_age_days,
         ]
 
+        trained_result: tuple[str, float] | None = None
         if self.model is not None:
             try:
                 probs = self.model.predict_proba([vec])[0]
-                classes = list(self.model.classes_)
-                # Confidence score based on top class
-                urgency_label = self.model.predict([vec])[0]
-                urgency_score = float(np.max(probs))
+                urgency_label = str(self.model.predict([vec])[0])
+                trained_result = (urgency_label, float(np.max(probs)))
             except Exception:
-                urgency_score = None
-        else:
-            urgency_score = None
-
-        if urgency_score is None:
-            # Calibrated heuristic urgency score (0.0 to 1.0)
-            urgency_score = (
-                min(1.0, features.inflow_amount_usd / 100000.0) * 0.35
-                + max(0.0, 1.0 - (features.complaint_lag_hours / 48.0)) * 0.30
-                + (features.mixer_used_flag * 0.20)
-                + min(1.0, features.peeling_hop_count / 4.0) * 0.15
-            )
-            urgency_score = min(0.96, max(0.40, urgency_score))
-
-            if urgency_score > 0.80:
-                hours_until = max(1.5, 6.0 - (urgency_score * 4.0))
-                urgency_label = "CRITICAL"
-            elif urgency_score > 0.60:
-                hours_until = max(6.0, 18.0 - (urgency_score * 12.0))
-                urgency_label = "HIGH"
-            else:
-                hours_until = max(18.0, 48.0 - (urgency_score * 30.0))
-                urgency_label = "MEDIUM"
-        else:
-            if urgency_label == "CRITICAL":
-                hours_until = max(1.5, 4.0 * (1.0 - urgency_score))
-            elif urgency_label == "HIGH":
-                hours_until = max(4.0, 12.0 * (1.0 - urgency_score))
-            else:
-                hours_until = max(18.0, 36.0 * (1.0 - urgency_score))
+                trained_result = None
 
         peak_hour = features.historical_peak_hour
         start_hour = (peak_hour - 2) % 24
         end_hour = (peak_hour + 2) % 24
-        window_str = f"{start_hour:02d}:00 - {end_hour:02d}:00 UTC (within {int(hours_until)}h)"
 
-        # Determine probable destination VASPs
         destinations = []
         if attributed_vasp and attributed_vasp != "Unknown":
             destinations.append(attributed_vasp)
-        
         for d in self.DESTINATIONS:
             if d not in destinations:
                 destinations.append(d)
         destinations = destinations[:3]
 
+        if trained_result is None:
+            # No trained checkpoint: refuse to fabricate an ML confidence or urgency
+            return WithdrawalPredictionResult(
+                predicted_window_utc=f"{start_hour:02d}:00 - {end_hour:02d}:00 UTC (historical peak heuristic)",
+                confidence=None,
+                hours_until_cashout=None,
+                peak_hour_utc=peak_hour,
+                probable_destinations=destinations,
+                freeze_urgency="UNKNOWN",
+                feature_importance=self._feature_weights,
+                mode="heuristic",
+            )
+
+        urgency_label, urgency_score = trained_result
+        if urgency_label == "CRITICAL":
+            hours_until = max(1.5, 4.0 * (1.0 - urgency_score))
+        elif urgency_label == "HIGH":
+            hours_until = max(4.0, 12.0 * (1.0 - urgency_score))
+        else:
+            hours_until = max(18.0, 36.0 * (1.0 - urgency_score))
+
+        window_str = f"{start_hour:02d}:00 - {end_hour:02d}:00 UTC (within {int(hours_until)}h)"
         return WithdrawalPredictionResult(
             predicted_window_utc=window_str,
             confidence=round(urgency_score, 2),
@@ -171,6 +159,7 @@ class WithdrawalPredictor:
             probable_destinations=destinations,
             freeze_urgency=urgency_label,
             feature_importance=self._feature_weights,
+            mode="live",
         )
 
 

@@ -10,7 +10,9 @@ Design-doc §2.2 & PRD §4.2:
 from __future__ import annotations
 
 import datetime as dt
-from typing import Sequence, Union
+from collections.abc import Sequence
+from typing import Union
+
 import numpy as np
 
 TimestampType = Union[str, dt.datetime, int, float]
@@ -19,18 +21,18 @@ TimestampType = Union[str, dt.datetime, int, float]
 def _parse_timestamp(ts: TimestampType) -> dt.datetime:
     """Parse various timestamp representations into UTC datetime."""
     if isinstance(ts, dt.datetime):
-        return ts if ts.tzinfo is not None else ts.replace(tzinfo=dt.timezone.utc)
+        return ts if ts.tzinfo is not None else ts.replace(tzinfo=dt.UTC)
     if isinstance(ts, (int, float)):
-        return dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc)
+        return dt.datetime.fromtimestamp(ts, tz=dt.UTC)
     if isinstance(ts, str):
         ts_clean = ts.replace("Z", "+00:00")
         try:
             parsed = dt.datetime.fromisoformat(ts_clean)
-            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.timezone.utc)
+            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.UTC)
         except ValueError:
             for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
                 try:
-                    return dt.datetime.strptime(ts, fmt).replace(tzinfo=dt.timezone.utc)
+                    return dt.datetime.strptime(ts, fmt).replace(tzinfo=dt.UTC)
                 except ValueError:
                     continue
             raise ValueError(f"Unrecognized timestamp format: {ts}")
@@ -46,7 +48,7 @@ def build_activity_histogram(timestamps: Sequence[TimestampType]) -> np.ndarray:
     for ts in timestamps:
         try:
             parsed = _parse_timestamp(ts)
-            utc_dt = parsed.astimezone(dt.timezone.utc)
+            utc_dt = parsed.astimezone(dt.UTC)
             counts[utc_dt.hour] += 1.0
         except Exception:
             continue

@@ -22,17 +22,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-# Ensure project root is in sys.path
-_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(_ROOT))
-sys.path.insert(0, str(_ROOT / "shared"))
-sys.path.insert(0, str(_ROOT / "services" / "case-engine"))
-sys.path.insert(0, str(_ROOT / "services" / "voiceguard"))
-sys.path.insert(0, str(_ROOT / "services" / "shadowtrace"))
-sys.path.insert(0, str(_ROOT / "services" / "chaineye"))
-
+from shared.provenance import Provenance
 from shared.schemas import Artifact, CaseFile, CrossModuleSignals, EvidenceObject
-from anchoring.anchor import compute_evidence_hash, anchor_evidence_onchain
+from services.case_engine.anchoring.anchor import AnchorUnavailable, compute_evidence_hash, anchor_evidence_onchain
+
+_ROOT = Path(__file__).resolve().parents[1]
 
 
 def run_demo_pipeline() -> bool:
@@ -63,6 +57,12 @@ def run_demo_pipeline() -> bool:
     # ── STEP 2: VoiceGuard Audio Analysis ─────────────────────────────────────
     print("\n[STEP 2/7] Running VoiceGuard on Vishing Audio Recording...")
     # Simulated 2-second overlapping chunk analysis from VoiceGuard
+    demo_prov = Provenance(
+        mode="simulated",
+        provider="demo.pipeline",
+        model_id="demo-fixture",
+        model_hash="none",
+    )
     vg_evidence = EvidenceObject(
         evidence_id=uuid4(),
         case_id=case_id,
@@ -73,6 +73,7 @@ def run_demo_pipeline() -> bool:
         verdict_code="SYNTHETIC_TTS",
         confidence=0.914,
         confidence_tier="high",
+        provenance=demo_prov,
         payload={
             "evidence_code": "EV-VG-2026-0891",
             "detected_segments": 3,
@@ -108,6 +109,7 @@ def run_demo_pipeline() -> bool:
         verdict_code="WITHDRAWAL_ALERT",
         confidence=0.82,
         confidence_tier="high",
+        provenance=demo_prov,
         payload={
             "evidence_code": "EV-CE-2026-0312",
             "suspect_wallet": suspect_wallet,
@@ -145,6 +147,7 @@ def run_demo_pipeline() -> bool:
         verdict_code="ACTOR_ATTRIBUTED",
         confidence=0.87,
         confidence_tier="high",
+        provenance=demo_prov,
         payload={
             "evidence_code": "EV-ST-2026-0445",
             "top_match_handle": "d4rk_exch4nger",
@@ -193,19 +196,22 @@ def run_demo_pipeline() -> bool:
 
     for i, ev in enumerate(case.evidence):
         cid = f"{mock_cid_base}_{ev.module_id}"
-        tx_hash = anchor_evidence_onchain(
-            evidence_hash_hex=ev.hash_sha256,
-            case_id=str(case_id),
-            module_id=ev.module_id,
-            ipfs_cid=cid,
-        )
-        ev.chain_anchor = tx_hash
-        ev.ipfs_cid = cid
-        anchor_hashes.append(tx_hash)
-        print(f"  [+] [{ev.module_id.upper()}] Anchored -> TX: {tx_hash} | IPFS: {cid[:18]}...")
+        try:
+            tx_hash = anchor_evidence_onchain(
+                evidence_hash_hex=ev.hash_sha256,
+                case_id=str(case_id),
+                module_id=ev.module_id,
+                ipfs_cid=cid,
+            )
+            ev.chain_anchor = tx_hash
+            ev.ipfs_cid = cid
+            anchor_hashes.append(tx_hash)
+            print(f"  [+] [{ev.module_id.upper()}] Anchored -> TX: {tx_hash} | IPFS: {cid[:18]}...")
+        except AnchorUnavailable as exc:
+            print(f"  [!] [{ev.module_id.upper()}] Skipping on-chain anchor ({exc})")
 
     case.anchor_tx_hashes = anchor_hashes
-    case.status = "ANCHORED"
+    case.status = "ANCHORED" if anchor_hashes else "CONVERGENCE_COMPUTED"
     print(f"  [+] Total Anchors:        {len(anchor_hashes)} verified on Polygon")
     print(f"  [+] Case Status:          {case.status}")
 
@@ -228,7 +234,7 @@ def run_demo_pipeline() -> bool:
         f.write(f"Suspect Wallet Address: {suspect_wallet}\n")
         f.write(f"Amount Involved: 4.73 BTC (~INR 2.4 Cr)\n")
         f.write(f"Predicted Withdrawal Window: Sep 16, 02:00-04:00 UTC\n")
-        f.write(f"Blockchain Evidence Anchor: {anchor_hashes[1]}\n")
+        f.write(f"Blockchain Evidence Anchor: {anchor_hashes[1] if len(anchor_hashes) > 1 else 'UNANCHORED (simulated)'}\n")
         f.write(f"Investigating Officer: Insp. R. Mehta, Cybercrime Cell\n")
 
     print(f"  [+] Case Manifest:        {case_manifest_path}")

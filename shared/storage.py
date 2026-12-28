@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import os
-from typing import Optional
 
 try:
     import boto3
@@ -27,7 +26,7 @@ MINIO_REGION     = os.getenv("MINIO_REGION", "us-east-1")
 
 BUCKETS = ["audio", "spectrograms", "graphs", "pdfs"]
 
-_client: Optional["boto3.client"] = None
+_client: boto3.client | None = None
 
 # Prohibited file extensions (potential executable/script attacks)
 DANGEROUS_EXTENSIONS = {
@@ -143,7 +142,7 @@ def scan_for_malware(data: bytes, filename: str) -> None:
                 res = s.recv(1024).decode("utf-8", errors="ignore")
                 if "FOUND" in res:
                     raise ValueError(f"Malware detected by antivirus: {res.strip()}")
-        except (ConnectionError, socket.timeout):
+        except (TimeoutError, ConnectionError):
             pass
 
 

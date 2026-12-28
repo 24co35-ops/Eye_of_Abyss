@@ -8,12 +8,8 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Optional
 
-try:
-    from shared.runtime_config import is_production, validate_secret
-except ImportError:
-    from runtime_config import is_production, validate_secret
+from shared.runtime_config import is_production, validate_secret
 
 logger = logging.getLogger("case_engine.convergence")
 
@@ -48,7 +44,7 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / norm if norm else 0.0
 
 
-def _neo4j_actor_link(wallet: Optional[str], handle: Optional[str]) -> Optional[str]:
+def _neo4j_actor_link(wallet: str | None, handle: str | None) -> str | None:
     """Query Neo4j for a shared actor node between a wallet address and a handle."""
     if not wallet and not handle:
         return None
@@ -96,26 +92,31 @@ def compute_signals(evidence_list: list[dict]) -> dict:
       VoiceGuard:  payload.active_hours  (not always present)
     """
     all_hours: list[list[int]] = []
-    wallet: Optional[str]      = None
-    handle: Optional[str]      = None
+    wallet: str | None      = None
+    handle: str | None      = None
+    inputs_available: list[str] = []
 
     for ev in evidence_list:
+        mod_id = ev.get("module_id", "unknown")
         p = ev.get("payload", {}) or {}
 
-        hours = p.get("active_hours") or p.get("temporal_profile", {}).get("active_hours")
+        hours = p.get("active_hours") or (p.get("temporal_profile") or {}).get("active_hours")
         if hours:
             all_hours.append([int(h) for h in hours])
+            inputs_available.append(f"hours:{mod_id}")
 
         if not wallet:
-            wallet = p.get("wallet_address") or p.get("top_wallet")
+            wallet = p.get("wallet_address") or p.get("top_wallet") or p.get("root_address")
+            if wallet:
+                inputs_available.append(f"wallet:{mod_id}")
         if not handle:
-            handle = (p.get("top_match") or {}).get("handle") or p.get("handle")
+            handle = (p.get("top_match") or {}).get("handle") or p.get("handle") or p.get("matched_handle")
+            if handle:
+                inputs_available.append(f"handle:{mod_id}")
 
-    # ── Timezone match ────────────────────────────────────────────────────────
+    # ── Timezone match (requires 2+ independent sources; never fabricate 0.5) ──
     if len(all_hours) >= 2:
         timezone_match = round(_jaccard(all_hours[0], all_hours[1]), 4)
-    elif len(all_hours) == 1:
-        timezone_match = 0.5  # one source, partial signal
     else:
         timezone_match = None
 
@@ -132,29 +133,32 @@ def compute_signals(evidence_list: list[dict]) -> dict:
     else:
         activity_overlap = None
 
-    # ── Actor graph link ──────────────────────────────────────────────────────
+    # ── Actor graph link (real Neo4j query only; no synthetic wallet_ links) ─
     actor_graph_link = _neo4j_actor_link(wallet, handle)
-    if not actor_graph_link and wallet:
-        actor_graph_link = f"wallet_{wallet}"  # fallback label
+    if actor_graph_link:
+        inputs_available.append("neo4j_actor_link")
 
     # ── Convergence confidence ────────────────────────────────────────────────
     scores = [s for s in [timezone_match, activity_overlap] if s is not None]
-    graph_bonus = 0.05 if actor_graph_link else 0.0
-    convergence_confidence = round((sum(scores) / len(scores) + graph_bonus) if scores else 0.0, 4)
-    convergence_confidence = min(convergence_confidence, 1.0)
+    if scores:
+        convergence_confidence: float | None = round(min(sum(scores) / len(scores), 1.0), 4)
+    else:
+        convergence_confidence = None
 
     return {
-        "timezone_match":        timezone_match,
-        "activity_overlap":      activity_overlap,
-        "actor_graph_link":      actor_graph_link,
+        "timezone_match": timezone_match,
+        "activity_overlap": activity_overlap,
+        "actor_graph_link": actor_graph_link,
         "convergence_confidence": convergence_confidence,
+        "inputs_available": inputs_available,
     }
 
 
 async def compute_and_save(case_id: str) -> dict:
     """Pull evidence from DB, compute signals, write back. Returns the signals dict."""
-    from db import Case, Evidence, SessionLocal
     from sqlalchemy import select
+
+    from services.case_engine.db import Case, Evidence, SessionLocal
 
     async with SessionLocal() as db:
         import uuid as _uuid

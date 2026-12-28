@@ -70,30 +70,28 @@ services:
   # ── Migrations + Seed (one-shot) ───────────────────────────────────────────
   migrate:
     build:
-      context: ../services/case-engine
+      context: ..
+      dockerfile: services/case-engine/Dockerfile
     environment:
       DATABASE_URL: postgresql://eyeofabyss:${POSTGRES_PASSWORD:-eob_dev_pg_pass_32chars_long!}@postgres:5432/eyeofabyss
-      PYTHONPATH: /shared:/app
       SEED_OWNER_EMAIL: ${SEED_OWNER_EMAIL:-owner@eyeofabyss.local}
       SEED_OWNER_PASSWORD: ${SEED_OWNER_PASSWORD:-eob-dev-owner-pass-32-chars-long!}
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
-      - ../scripts:/scripts:ro
     depends_on:
       postgres:
         condition: service_healthy
     command: >
       sh -c "alembic -c alembic.ini upgrade head &&
-             python /scripts/seed.py || true"
+             python /app/scripts/seed.py"
     restart: "no"
 
   # ── Backend Services (Protected behind Nginx, routed on app_tier) ─────────
   case-engine:
     build:
-      context: ../services/case-engine
+      context: ..
+      dockerfile: services/case-engine/Dockerfile
     environment:
       DATABASE_URL: postgresql://eyeofabyss:${POSTGRES_PASSWORD:-eob_dev_pg_pass_32chars_long!}@postgres:5432/eyeofabyss
       NEO4J_URI: bolt://neo4j:7687
@@ -110,12 +108,9 @@ services:
       MINIO_ENDPOINT: http://minio:9000
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-eob_dev_minio_user}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-eob_dev_minio_root_pass_32chars!}
-      PYTHONPATH: /shared:/app
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -123,11 +118,12 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    command: uvicorn main:app --host 0.0.0.0 --port 8000
+    command: uvicorn services.case_engine.main:app --host 0.0.0.0 --port 8000
 
   case-engine-worker:
     build:
-      context: ../services/case-engine
+      context: ..
+      dockerfile: services/case-engine/Dockerfile
     environment:
       DATABASE_URL: postgresql://eyeofabyss:${POSTGRES_PASSWORD:-eob_dev_pg_pass_32chars_long!}@postgres:5432/eyeofabyss
       REDIS_URL: redis://:${REDIS_PASSWORD:-eob_dev_redis_pass_32chars!}@redis:6379/0
@@ -136,22 +132,20 @@ services:
       EVIDENCE_REGISTRY_ADDRESS: ${EVIDENCE_REGISTRY_ADDRESS:-}
       PINATA_API_KEY: ${PINATA_API_KEY:-}
       PINATA_SECRET_KEY: ${PINATA_SECRET_KEY:-}
-      PYTHONPATH: /shared:/app
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
     depends_on:
       redis:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    command: celery -A tasks.celery_app worker --loglevel=info
+    command: celery -A services.case_engine.tasks.celery_app worker --loglevel=info
 
   voiceguard:
     build:
-      context: ../services/voiceguard
+      context: ..
+      dockerfile: services/voiceguard/Dockerfile
     environment:
       DATABASE_URL: postgresql://eyeofabyss:${POSTGRES_PASSWORD:-eob_dev_pg_pass_32chars_long!}@postgres:5432/eyeofabyss
       REDIS_URL: redis://:${REDIS_PASSWORD:-eob_dev_redis_pass_32chars!}@redis:6379/0
@@ -159,20 +153,18 @@ services:
       MINIO_ENDPOINT: http://minio:9000
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-eob_dev_minio_user}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-eob_dev_minio_root_pass_32chars!}
-      PYTHONPATH: /shared:/app
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
     depends_on:
       redis:
         condition: service_healthy
-    command: uvicorn main:app --host 0.0.0.0 --port 8001
+    command: uvicorn services.voiceguard.main:app --host 0.0.0.0 --port 8001
 
   shadowtrace:
     build:
-      context: ../services/shadowtrace
+      context: ..
+      dockerfile: services/shadowtrace/Dockerfile
     environment:
       DATABASE_URL: postgresql://eyeofabyss:${POSTGRES_PASSWORD:-eob_dev_pg_pass_32chars_long!}@postgres:5432/eyeofabyss
       NEO4J_URI: bolt://neo4j:7687
@@ -183,12 +175,9 @@ services:
       MINIO_ENDPOINT: http://minio:9000
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-eob_dev_minio_user}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-eob_dev_minio_root_pass_32chars!}
-      PYTHONPATH: /shared:/app
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -196,11 +185,12 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    command: uvicorn main:app --host 0.0.0.0 --port 8002
+    command: uvicorn services.shadowtrace.main:app --host 0.0.0.0 --port 8002
 
   chaineye:
     build:
-      context: ../services/chaineye
+      context: ..
+      dockerfile: services/chaineye/Dockerfile
     environment:
       DATABASE_URL: postgresql://eyeofabyss:${POSTGRES_PASSWORD:-eob_dev_pg_pass_32chars_long!}@postgres:5432/eyeofabyss
       NEO4J_URI: bolt://neo4j:7687
@@ -214,12 +204,9 @@ services:
       MINIO_ENDPOINT: http://minio:9000
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-eob_dev_minio_user}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-eob_dev_minio_root_pass_32chars!}
-      PYTHONPATH: /shared:/app
     networks:
       - app_tier
       - db_tier
-    volumes:
-      - ../shared:/shared:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -227,7 +214,7 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    command: uvicorn main:app --host 0.0.0.0 --port 8003
+    command: uvicorn services.chaineye.main:app --host 0.0.0.0 --port 8003
 
   # ── Frontend ───────────────────────────────────────────────────────────────
   frontend:

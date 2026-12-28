@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 
 _PROD = {"prod", "production"}
 _DEV_ORIGINS = [

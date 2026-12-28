@@ -5,13 +5,13 @@ Supports Polygon, Ethereum, Arbitrum, Base, and Mock adapter for testing.
 
 from __future__ import annotations
 
-import json
 import os
 import threading
 from abc import ABC, abstractmethod
-from typing import Any, Optional
+
 from pydantic import BaseModel
 
+from shared.abi import EVIDENCE_REGISTRY_ABI
 from shared.logging_config import setup_logger
 
 logger = setup_logger("eob.blockchain")
@@ -23,11 +23,11 @@ class AnchorResult(BaseModel):
     success: bool
     network: str
     tx_hash: str
-    block_number: Optional[int] = None
+    block_number: int | None = None
     contract_address: str
     explorer_url: str
     timestamp: str
-    error: Optional[str] = None
+    error: str | None = None
 
 
 class BlockchainAdapter(ABC):
@@ -36,7 +36,6 @@ class BlockchainAdapter(ABC):
     @abstractmethod
     def get_network_name(self) -> str:
         """Name of the network, e.g. 'polygon', 'ethereum', 'arbitrum'."""
-        pass
 
     @abstractmethod
     def anchor_hash(
@@ -47,7 +46,6 @@ class BlockchainAdapter(ABC):
         ipfs_cid: str,
     ) -> AnchorResult:
         """Anchor evidence metadata onto the smart contract."""
-        pass
 
 
 class Web3BlockchainAdapter(BlockchainAdapter):
@@ -78,20 +76,19 @@ class Web3BlockchainAdapter(BlockchainAdapter):
         ipfs_cid: str,
     ) -> AnchorResult:
         import datetime
-        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        now_iso = datetime.datetime.now(datetime.UTC).isoformat()
         
         if not self.rpc_url or not self.private_key or not self.contract_address:
-            # Fallback when credentials are not configured in dev
-            logger.info(f"[{self.network_name}] Dev fallback anchor for {case_id}")
-            mock_hash = "0x" + os.urandom(32).hex()
+            logger.warning(f"[{self.network_name}] AnchorUnavailable: missing RPC URL, private key, or contract address")
             return AnchorResult(
-                success=True,
+                success=False,
                 network=self.network_name,
-                tx_hash=mock_hash,
-                block_number=42000000,
-                contract_address=self.contract_address or "0x89F2A93C72E34159042b781E6B8c4D1194209581",
-                explorer_url=f"{self.explorer_base_url}/tx/{mock_hash}",
+                tx_hash="",
+                block_number=None,
+                contract_address=self.contract_address,
+                explorer_url="",
                 timestamp=now_iso,
+                error="AnchorUnavailable: rpc_url, private_key, and contract_address are required",
             )
 
         try:
@@ -102,23 +99,7 @@ class Web3BlockchainAdapter(BlockchainAdapter):
 
             account = w3.eth.account.from_key(self.private_key)
             
-            # Evidence Registry ABI snippet (matches contracts/contracts/EvidenceRegistry.sol)
-            abi = [
-                {
-                    "inputs": [
-                        {"name": "evidenceHash", "type": "bytes32"},
-                        {"name": "caseId", "type": "string"},
-                        {"name": "moduleId", "type": "string"},
-                        {"name": "ipfsCid", "type": "string"},
-                    ],
-                    "name": "anchor",
-                    "outputs": [],
-                    "stateMutability": "nonpayable",
-                    "type": "function",
-                }
-            ]
-            
-            contract = w3.eth.contract(address=Web3.to_checksum_address(self.contract_address), abi=abi)
+            contract = w3.eth.contract(address=Web3.to_checksum_address(self.contract_address), abi=EVIDENCE_REGISTRY_ABI)
             
             # Clean bytes32 hash
             clean_hash = evidence_hash.removeprefix("0x").zfill(64)[:64]
@@ -143,7 +124,7 @@ class Web3BlockchainAdapter(BlockchainAdapter):
             })
 
             signed = w3.eth.account.sign_transaction(tx, self.private_key)
-            raw_tx = getattr(signed, "raw_transaction", None) or getattr(signed, "rawTransaction")
+            raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
             tx_hash_bytes = w3.eth.send_raw_transaction(raw_tx)
             tx_hash_hex = tx_hash_bytes.hex()
             
@@ -187,7 +168,7 @@ class MockBlockchainAdapter(BlockchainAdapter):
             block_number=1337,
             contract_address="0x0000000000000000000000000000000000000000",
             explorer_url=f"https://mockscan.io/tx/{mock_tx}",
-            timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
         )
 
 

@@ -4,33 +4,20 @@ Tests VASP attribution, explorer, heuristics, GNN classification, XGBoost predic
 FastAPI endpoints, and EvidenceObject generation.
 """
 
-import hashlib
-import json
-import os
-import sys
-from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
-# Setup sys.path
-_ROOT = Path(__file__).resolve().parents[3]
-_SHARED = _ROOT / "shared"
-_CHAINEYE = Path(__file__).resolve().parents[1]
-
-for p in (str(_ROOT), str(_SHARED), str(_CHAINEYE)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
-from shared.schemas import EvidenceObject
 from services.chaineye.attribution.vasp_registry import (
-    KNOWN_ENTITIES,
     get_risk_score,
     get_vasp_attribution,
 )
 from services.chaineye.gnn.inference import extract_node_features_16dim, gnn_service
-from services.chaineye.graph.builder import build_transaction_graph, export_cytoscape_json
+from services.chaineye.graph.builder import (
+    build_transaction_graph,
+    export_cytoscape_json,
+)
 from services.chaineye.graph.clustering import (
     DisjointSet,
     apply_cospend_heuristic,
@@ -38,6 +25,7 @@ from services.chaineye.graph.clustering import (
     detect_peeling_chains,
 )
 from services.chaineye.graph.explorer import (
+    ProviderUnavailable,
     TransactionRecord,
     detect_chain,
     fetch_address_transactions,
@@ -48,8 +36,14 @@ from services.chaineye.prediction.features import extract_withdrawal_features
 from services.chaineye.prediction.model import withdrawal_predictor
 from services.chaineye.synthetic.generator import generate_synthetic_actor_flow
 
-
 # ── Fixtures & Client ─────────────────────────────────────────────────────────
+
+@pytest.fixture
+def auth_headers():
+    from shared.auth import Role, create_access_token
+    tok = create_access_token(str(uuid4()), Role.INVESTIGATOR.value, "ce_test@eob.local")
+    return {"Authorization": f"Bearer {tok}"}
+
 
 @pytest.fixture
 def client():
@@ -105,8 +99,13 @@ def test_detect_chain():
 
 
 @pytest.mark.asyncio
-async def test_fetch_address_transactions_mock(sample_wallet):
-    txs = await fetch_address_transactions(sample_wallet, chain="ethereum", depth=3)
+async def test_fetch_address_transactions_fails_closed_unless_simulated(sample_wallet, monkeypatch):
+    monkeypatch.setenv("ALCHEMY_API_KEY", "")
+    monkeypatch.setenv("ETHERSCAN_API_KEY", "")
+    with pytest.raises(ProviderUnavailable):
+        await fetch_address_transactions(sample_wallet, chain="ethereum", depth=3)
+
+    txs = await fetch_address_transactions(sample_wallet, chain="ethereum", depth=3, allow_simulated=True)
     assert len(txs) > 0
     assert any(tx.from_address == sample_wallet for tx in txs)
     assert all(tx.amount_usd > 0 for tx in txs)
@@ -200,8 +199,8 @@ def test_withdrawal_prediction_features(sample_transactions):
 
     res = withdrawal_predictor.predict(feat, attributed_vasp="Binance")
     assert "UTC" in res.predicted_window_utc
-    assert res.confidence > 0.0
-    assert res.freeze_urgency in ["CRITICAL", "HIGH", "MEDIUM"]
+    assert res.confidence is None  # no trained checkpoint loaded
+    assert res.freeze_urgency in ["CRITICAL", "HIGH", "MEDIUM", "UNKNOWN"]
     assert "Binance" in res.probable_destinations
 
 
@@ -222,15 +221,15 @@ def test_endpoint_health(client):
     assert res.json()["service"] == "chaineye"
 
 
-def test_endpoint_attribution(client):
-    res = client.get("/attribution/0x71c83638379185a61142b19127765f14f0d6498b")
+def test_endpoint_attribution(client, auth_headers):
+    res = client.get("/attribution/0x71c83638379185a61142b19127765f14f0d6498b", headers=auth_headers)
     assert res.status_code == 200
     data = res.json()
     assert "Binance" in data["entity_name"]
     assert data["is_vasp"] is True
 
 
-def test_endpoint_predict_withdrawal(client):
+def test_endpoint_predict_withdrawal(client, auth_headers):
     res = client.post(
         "/predict/withdrawal",
         json={
@@ -240,14 +239,15 @@ def test_endpoint_predict_withdrawal(client):
             "complaint_lag_hours": 4.0,
             "attributed_vasp": "FixedFloat",
         },
+        headers=auth_headers,
     )
     assert res.status_code == 200
     data = res.json()
     assert "predicted_window_utc" in data
-    assert data["freeze_urgency"] in ["CRITICAL", "HIGH", "MEDIUM"]
+    assert data["freeze_urgency"] in ["CRITICAL", "HIGH", "MEDIUM", "UNKNOWN"]
 
 
-def test_endpoint_trace_wallet_evidence_object(client):
+def test_endpoint_trace_wallet_evidence_object(client, auth_headers):
     target = "0x71C83638379185a61142b19127765F14f0D6498B"
     case_id = str(uuid4())
     res = client.post(
@@ -258,11 +258,15 @@ def test_endpoint_trace_wallet_evidence_object(client):
             "depth": 3,
             "chain": "ethereum",
             "officer_id": "OFFICER_999",
+            "allow_simulated": True,
         },
+        headers=auth_headers,
     )
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "COMPLETED"
+    assert data["simulated"] is True
+    assert data["provenance"]["mode"] == "simulated"
     assert "job_id" in data
     job_id = data["job_id"]
 
@@ -271,32 +275,37 @@ def test_endpoint_trace_wallet_evidence_object(client):
     assert ev["module_id"] == "chaineye"
     assert ev["case_id"] == case_id
     assert ev["verdict_code"] == "CHAINEYE_VASP_ATTRIBUTION"
+    assert ev["provenance"]["mode"] == "simulated"
     assert len(ev["artifacts"]) >= 1
     assert ev["artifacts"][0]["file_type"] == "application/json"
     assert ev["hash_sha256"].startswith("0x")
     assert len(ev["hash_sha256"]) == 66
 
     # Test GET /trace/{job_id}
-    job_res = client.get(f"/trace/{job_id}")
+    job_res = client.get(f"/trace/{job_id}", headers=auth_headers)
     assert job_res.status_code == 200
     assert job_res.json()["job_id"] == job_id
 
 
-def test_endpoint_trace_transaction(client):
+def test_endpoint_trace_transaction(client, auth_headers):
     res = client.post(
         "/trace/transaction",
         json={
             "tx_hash": "0x456789abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234",
             "chain": "ethereum",
         },
+        headers=auth_headers,
     )
-    assert res.status_code == 200
-    assert res.json()["status"] == "COMPLETED"
+    assert res.status_code == 501
 
 
-def test_endpoint_graph(client):
+def test_endpoint_graph(client, auth_headers):
     target = "0x71C83638379185a61142b19127765F14f0D6498B"
-    res = client.get(f"/graph/{target}")
+    # Fails closed without allow_simulated if not cached
+    res_fail = client.get("/graph/0x000000000000000000000000000000000000dead", headers=auth_headers)
+    assert res_fail.status_code == 503
+
+    res = client.get(f"/graph/{target}?allow_simulated=true", headers=auth_headers)
     assert res.status_code == 200
     data = res.json()
     assert "elements" in data
@@ -304,18 +313,18 @@ def test_endpoint_graph(client):
     assert "edges" in data["elements"]
 
 
-def test_endpoint_graph_export(client):
+def test_endpoint_graph_export(client, auth_headers):
     target = "0x71C83638379185a61142b19127765F14f0D6498B"
-    res_json = client.get(f"/graph/{target}/export?format=json")
+    res_json = client.get(f"/graph/{target}/export?format=json&allow_simulated=true", headers=auth_headers)
     assert res_json.status_code == 200
     assert "elements" in res_json.json()
 
-    res_xml = client.get(f"/graph/{target}/export?format=graphml")
+    res_xml = client.get(f"/graph/{target}/export?format=graphml&allow_simulated=true", headers=auth_headers)
     assert res_xml.status_code == 200
     assert "graphml" in res_xml.text
 
 
-def test_endpoint_predict_train(client):
+def test_endpoint_predict_train(client, auth_headers):
     samples = [
         {
             "inflow_amount_usd": 150000.0,
@@ -336,7 +345,7 @@ def test_endpoint_predict_train(client):
             "urgency_label": "MEDIUM",
         },
     ]
-    res = client.post("/predict/train", json={"samples": samples})
+    res = client.post("/predict/train", json={"samples": samples}, headers=auth_headers)
     assert res.status_code == 200
     data = res.json()
     assert data["status"] in ("trained", "skipped")

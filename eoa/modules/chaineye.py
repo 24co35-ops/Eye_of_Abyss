@@ -7,19 +7,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 from uuid import UUID, uuid4
 
-_ROOT = Path(__file__).resolve().parents[2]
-_SVC = _ROOT / "services" / "chaineye"
-for p in [str(_SVC), str(_ROOT / "shared"), str(_ROOT)]:
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
 from eoa.core.interfaces import AnalysisError, EvidenceModule, ModuleInput, compute_canonical_evidence_hash
+from shared.canonical import CANONICALIZATION_VERSION
+from shared.provenance import Provenance
 from shared.schemas import Artifact, EvidenceObject
 
 logger = logging.getLogger("eoa.chaineye")
@@ -69,13 +65,20 @@ class ChainEyeModule:
         chain = detect_chain(root_addr) if input_data.chain == "auto" else input_data.chain
         depth = input_data.depth or 3
 
-        # 1. Fetch transactions (or generate synthetic trace flow if offline)
+        # 1. Fetch transactions (use allow_simulated=True only if metadata allows or offline demo)
+        used_simulated = False
+        allow_sim = bool(input_data.metadata.get("allow_simulated", True))
         try:
-            txs = await fetch_address_transactions(root_addr, chain=chain, depth=depth)
-            if not txs:
-                txs = generate_mock_trace_flow(root_addr, chain=chain, depth=depth)
+            txs = await fetch_address_transactions(root_addr, chain=chain, depth=depth, allow_simulated=allow_sim)
+            has_live_creds = chain == "bitcoin" or bool(
+                os.getenv("ALCHEMY_API_KEY", "").strip() or os.getenv("ETHERSCAN_API_KEY", "").strip()
+            )
+            used_simulated = bool(allow_sim and not has_live_creds)
         except Exception:
+            if not allow_sim:
+                raise
             txs = generate_mock_trace_flow(root_addr, chain=chain, depth=depth)
+            used_simulated = True
 
         # 2. Build graph & clustering heuristics
         G, clusters = build_transaction_graph(root_addr, txs)
@@ -93,15 +96,18 @@ class ChainEyeModule:
         cytoscape_graph = export_cytoscape_json(G, clusters, root_addr)
         tot_vol = cytoscape_graph.get("summary", {}).get("total_volume_usd", 0.0)
         vasp_name = gnn_result["attributed_vasp"]
-        risk_score = gnn_result.get("confidence", 0.82)
+        risk_score = gnn_result.get("confidence")
 
         verdict_text = (
             f"Cryptocurrency trail traced to {vasp_name} across {depth} hops (${tot_vol:,.2f} total volume). "
             f"GNN classified as {gnn_result.get('root_category', 'UNKNOWN')} with {pred_result.freeze_urgency} cashout urgency."
         )
 
-        tier: Literal["high", "medium", "low"] = (
-            "high" if risk_score >= 0.75 else "medium" if risk_score >= 0.45 else "low"
+        tier: Literal["high", "medium", "low", "unknown"] = (
+            "unknown" if risk_score is None
+            else "high" if risk_score >= 0.75
+            else "medium" if risk_score >= 0.45
+            else "low"
         )
 
         # 6. Optional Neo4j graph sync (best-effort; zero failure if offline)
@@ -170,6 +176,15 @@ class ChainEyeModule:
             confidence=risk_score,
             confidence_tier=tier,
             payload=payload,
+            provenance=Provenance(
+                mode="simulated" if used_simulated else ("live" if gnn_result.get("mode") == "live" else "heuristic"),
+                provider=f"chaineye.{'mock' if used_simulated else chain}",
+                model_id=gnn_result.get("model_id", "vasp-registry-heuristic"),
+                model_hash=gnn_result.get("model_hash", "none"),
+                canonicalization_version=CANONICALIZATION_VERSION,
+                tool_version="1.0.0",
+            ),
+            canonicalization_version=CANONICALIZATION_VERSION,
             artifacts=artifacts,
             submitted_by=input_data.officer_id,
             submitted_at=now,
@@ -178,3 +193,4 @@ class ChainEyeModule:
         ev_dict = ev.model_dump(mode="json")
         ev.hash_sha256 = compute_canonical_evidence_hash(ev_dict)
         return ev
+

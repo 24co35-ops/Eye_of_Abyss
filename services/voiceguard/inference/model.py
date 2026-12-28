@@ -1,39 +1,45 @@
-"""VoiceGuard — dual-branch inference + score fusion.
+"""VoiceGuard — dual-branch inference + honest heuristic fallback.
 
-Design-doc §2.1:
-  Branch A: DistilWav2Vec2 → sigmoid → P(synthetic)
-  Branch B: ECAPA-TDNN → softmax → [real, TTS, voice_conv, replay]
-  Fusion: 0.6 * A + 0.4 * B(TTS+vc+replay)
-  Threshold: >0.72 → SYNTHETIC, 0.45–0.72 → UNCERTAIN, <0.45 → REAL
+Branch A: Spoof-detection Transformer checkpoint (only if VOICEGUARD_SPOOF_MODEL is set).
+Branch B: ECAPA-TDNN artifact classifier (only if VOICEGUARD_ECAPA_WEIGHTS checkpoint exists).
+When no verified checkpoint is loaded, runs acoustic spectral screening in explicit
+mode="heuristic" with confidence=None and confidence_tier="unknown".
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional
+from pathlib import Path
+from typing import Any, Literal
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 logger = logging.getLogger(__name__)
 
-# Thresholds from design-doc §2.1
+# Thresholds used to map acoustic score -> coarse screening bucket
 THRESHOLD_SYNTHETIC = 0.72
 THRESHOLD_UNCERTAIN_LOW = 0.45
 
-# Fusion weights from design-doc §2.1
+# Fusion weights when both checkpoints are loaded
 WEIGHT_A = 0.6
 WEIGHT_B = 0.4
 
 _DEVICE: torch.device | None = None
-_wav2vec_pipeline = None  # HuggingFace pipeline or feature extractor
+_wav2vec_pipeline = None
 _wav2vec_model = None
 _wav2vec_processor = None
 _ecapa_model = None
+
+_wav2vec_checkpoint_loaded = False
+_ecapa_checkpoint_loaded = False
+_loaded_model_id = "acoustic-spectral-heuristic"
+_loaded_model_hash = "none"
 
 
 def get_device_info() -> dict[str, Any]:
@@ -44,6 +50,9 @@ def get_device_info() -> dict[str, Any]:
         "device": str(dev),
         "cuda_available": cuda_avail,
         "device_name": torch.cuda.get_device_name(0) if cuda_avail else "CPU Fallback (Host Processor)",
+        "mode": "live" if (_wav2vec_checkpoint_loaded or _ecapa_checkpoint_loaded) else "heuristic",
+        "model_id": _loaded_model_id,
+        "model_hash": _loaded_model_hash,
         "status_message": (
             f"VoiceGuard running on GPU acceleration ({torch.cuda.get_device_name(0)})"
             if cuda_avail
@@ -68,13 +77,13 @@ def _device() -> torch.device:
 
 class SEBlock(nn.Module):
     """Squeeze-and-Excitation block for ECAPA-TDNN channel attention."""
+
     def __init__(self, channels: int, reduction: int = 4):
         super().__init__()
         self.fc1 = nn.Linear(channels, channels // reduction)
         self.fc2 = nn.Linear(channels // reduction, channels)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x shape: (B, C, T)
         b, c, _ = x.shape
         w = torch.mean(x, dim=2)
         w = F.relu(self.fc1(w))
@@ -83,7 +92,8 @@ class SEBlock(nn.Module):
 
 
 class ECAPATDNN(nn.Module):
-    """Real ECAPA-TDNN acoustic feature extractor and artifact classifier."""
+    """ECAPA-TDNN acoustic feature extractor and 4-class artifact classifier."""
+
     def __init__(self, in_channels: int = 40, channels: int = 128, num_classes: int = 4):
         super().__init__()
         self.conv1 = nn.Conv1d(in_channels, channels, kernel_size=5, padding=2)
@@ -93,7 +103,6 @@ class ECAPATDNN(nn.Module):
         self.conv3 = nn.Conv1d(channels, channels, kernel_size=3, dilation=3, padding=3)
         self.se3 = SEBlock(channels)
         self.mfa = nn.Conv1d(channels * 3, channels * 2, kernel_size=1)
-        # Statistical pooling: mean (256) + std (256) = 512
         self.fc = nn.Sequential(
             nn.Linear(channels * 4, 128),
             nn.LayerNorm(128),
@@ -103,16 +112,15 @@ class ECAPATDNN(nn.Module):
         self.eval()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Support 1D (40,), 2D (40, T) or (B, 40), and 3D (B, C, T)
         orig_dim = x.dim()
         if orig_dim == 1:
-            x = x.unsqueeze(0).unsqueeze(-1)  # (1, 40, 1)
+            x = x.unsqueeze(0).unsqueeze(-1)
         elif orig_dim == 2:
             if x.shape[0] == 40:
-                x = x.unsqueeze(0)  # (1, 40, T)
+                x = x.unsqueeze(0)
             else:
-                x = x.unsqueeze(-1)  # (B, 40, 1)
-        
+                x = x.unsqueeze(-1)
+
         x1 = F.relu(self.conv1(x))
         x1 = self.se1(x1)
         x2 = F.relu(self.conv2(x1))
@@ -131,59 +139,103 @@ class ECAPATDNN(nn.Module):
         return out
 
 
-# Alias for test & backward compatibility
+# Backward-compatible class alias for architecture tests
 ECAPAStub = ECAPATDNN
 
 
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
 def load_models() -> None:
-    """Called once at startup. Loads DistilWav2Vec2 and ECAPA-TDNN models."""
+    """Load verified spoof-detection checkpoints if configured; otherwise stay heuristic."""
     global _wav2vec_pipeline, _ecapa_model, _wav2vec_model, _wav2vec_processor
+    global _wav2vec_checkpoint_loaded, _ecapa_checkpoint_loaded
+    global _loaded_model_id, _loaded_model_hash
+
     dev = _device()
+    _wav2vec_checkpoint_loaded = False
+    _ecapa_checkpoint_loaded = False
+    _wav2vec_model = None
+    _wav2vec_processor = None
+    _wav2vec_pipeline = None
+    _ecapa_model = None
+    _loaded_model_id = "acoustic-spectral-heuristic"
+    _loaded_model_hash = "none"
 
-    # 1. Branch A: DistilWav2Vec2 via HuggingFace
-    try:
-        from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
-        model_name = os.environ.get("WAV2VEC_MODEL", "facebook/wav2vec2-base")
-        _wav2vec_processor = AutoFeatureExtractor.from_pretrained(model_name)
-        _wav2vec_model = AutoModelForAudioClassification.from_pretrained(model_name)
-        _wav2vec_model.to(dev)
-        _wav2vec_model.eval()
-        logger.info("Branch A (Wav2Vec2 / DistilWav2Vec2) loaded on %s: %s", dev, model_name)
-    except Exception as exc:
-        logger.warning("HuggingFace AutoModel failed (%s); trying pipeline fallback.", exc)
+    loaded_ids: list[str] = []
+    loaded_hashes: list[str] = []
+
+    # 1. Branch A: only load an explicit spoof-detection checkpoint (never base wav2vec2 + random head)
+    spoof_model = os.environ.get("VOICEGUARD_SPOOF_MODEL", "").strip()
+    if spoof_model:
         try:
-            from transformers import pipeline as hf_pipeline
-            model_name = os.environ.get("WAV2VEC_MODEL", "facebook/wav2vec2-base")
-            _wav2vec_pipeline = hf_pipeline(
-                "audio-classification",
-                model=model_name,
-                device=0 if dev.type == "cuda" else -1,
+            from transformers import (
+                AutoFeatureExtractor,
+                AutoModelForAudioClassification,
             )
-            logger.info("Branch A (DistilWav2Vec2 pipeline) loaded: %s", model_name)
-        except Exception as exc2:
-            logger.warning("DistilWav2Vec2 unavailable (%s); using acoustic spectral heuristic fallback.", exc2)
-            _wav2vec_pipeline = None
+            _wav2vec_processor = AutoFeatureExtractor.from_pretrained(spoof_model)
+            _wav2vec_model = AutoModelForAudioClassification.from_pretrained(spoof_model)
+            _wav2vec_model.to(dev)
+            _wav2vec_model.eval()
+            _wav2vec_checkpoint_loaded = True
+            loaded_ids.append(spoof_model)
+            sp_path = Path(spoof_model)
+            if sp_path.is_file():
+                loaded_hashes.append(_file_sha256(sp_path))
+            else:
+                loaded_hashes.append("hf:" + hashlib.sha256(spoof_model.encode("utf-8")).hexdigest()[:16])
+            logger.info("Branch A verified spoof checkpoint loaded: %s", spoof_model)
+        except Exception as exc:
+            logger.warning("Configured VOICEGUARD_SPOOF_MODEL (%s) failed to load (%s); Branch A disabled.", spoof_model, exc)
+            _wav2vec_model = None
+            _wav2vec_processor = None
+            _wav2vec_checkpoint_loaded = False
 
-    # 2. Branch B: ECAPA-TDNN
-    try:
-        # Check if speechbrain is available
-        from speechbrain.inference.speaker import EncoderClassifier
-        _ecapa_model = EncoderClassifier.from_hparams(
-            source="speechbrain/spkrec-ecapa-voxceleb",
-            run_opts={"device": str(dev)},
-        )
-        logger.info("Branch B (SpeechBrain ECAPA-TDNN) loaded successfully.")
-    except Exception as exc:
-        logger.info("SpeechBrain not present (%s); initializing native PyTorch ECAPA-TDNN architecture.", exc)
-        _ecapa_model = ECAPATDNN(in_channels=40, channels=128, num_classes=4).to(dev)
-        _ecapa_model.eval()
-        logger.info("Branch B (Native PyTorch ECAPA-TDNN) initialized on %s.", dev)
+    # 2. Branch B: only use ECAPA-TDNN when verified checkpoint weights exist on disk
+    ecapa_weights = os.environ.get("VOICEGUARD_ECAPA_WEIGHTS", "").strip()
+    if ecapa_weights and Path(ecapa_weights).is_file():
+        try:
+            ecapa_path = Path(ecapa_weights)
+            model = ECAPATDNN(in_channels=40, channels=128, num_classes=4).to(dev)
+            state = torch.load(ecapa_path, map_location=dev, weights_only=True)
+            model.load_state_dict(state)
+            model.eval()
+            _ecapa_model = model
+            _ecapa_checkpoint_loaded = True
+            loaded_ids.append("ecapa-tdnn")
+            loaded_hashes.append(_file_sha256(ecapa_path))
+            logger.info("Branch B verified ECAPA-TDNN weights loaded from %s", ecapa_path)
+        except Exception as exc:
+            logger.warning("Configured VOICEGUARD_ECAPA_WEIGHTS failed to load (%s); Branch B disabled.", exc)
+            _ecapa_model = None
+            _ecapa_checkpoint_loaded = False
+
+    if loaded_ids:
+        _loaded_model_id = "+".join(loaded_ids)
+        _loaded_model_hash = "|".join(loaded_hashes)
+    else:
+        logger.info("No VoiceGuard ML checkpoints configured; operating in honest spectral heuristic mode.")
 
 
 # ── Per-window inference ─────────────────────────────────────────────────────
 
-def _branch_a(waveform: np.ndarray) -> float:
-    """Returns P(synthetic) ∈ [0,1] from DistilWav2Vec2."""
+def _spectral_heuristic(waveform: np.ndarray) -> float:
+    """Deterministic spectral flatness + rolloff acoustic heuristic ∈ [0.05, 0.95]."""
+    import librosa
+    flatness = float(librosa.feature.spectral_flatness(y=waveform).mean())
+    rolloff = float(librosa.feature.spectral_rolloff(y=waveform, sr=16_000).mean() / 8000.0)
+    return float(np.clip(flatness * 18.0 + (1.0 - rolloff) * 0.25, 0.05, 0.95))
+
+
+def _branch_a(waveform: np.ndarray) -> float | None:
+    """Returns P(synthetic) ∈ [0,1] only when a verified spoof-detection checkpoint is loaded."""
+    if not _wav2vec_checkpoint_loaded:
+        return None
     dev = _device()
     if _wav2vec_model is not None and _wav2vec_processor is not None:
         try:
@@ -193,12 +245,10 @@ def _branch_a(waveform: np.ndarray) -> float:
             with torch.no_grad():
                 logits = _wav2vec_model(**inputs).logits
                 probs = torch.softmax(logits, dim=-1).cpu().numpy()[0]
-            # If binary or multi-class, compute non-zero / anomaly probability
             if len(probs) >= 2:
-                # Top probability or anomaly score
                 return float(np.clip(probs[-1] if len(probs) == 2 else np.max(probs[1:]), 0.05, 0.98))
         except Exception as e:
-            logger.debug("Wav2Vec2 forward pass fallback: %s", e)
+            logger.debug("Spoof checkpoint forward pass failed: %s", e)
 
     if _wav2vec_pipeline is not None:
         try:
@@ -210,46 +260,22 @@ def _branch_a(waveform: np.ndarray) -> float:
             return float(scores.get("FAKE", scores.get("SYNTHETIC", 1.0 - scores.get("REAL", 0.5))))
         except Exception:
             pass
-
-    # High-fidelity spectral flatness & phase consistency proxy
-    import librosa
-    flatness = float(librosa.feature.spectral_flatness(y=waveform).mean())
-    rolloff = float(librosa.feature.spectral_rolloff(y=waveform, sr=16_000).mean() / 8000.0)
-    # Synthetic TTS speech typically exhibits unnatural spectral rolloff and flatness consistency
-    p_syn = float(np.clip(flatness * 18.0 + (1.0 - rolloff) * 0.25, 0.05, 0.95))
-    return p_syn
+    return None
 
 
-def _branch_b(mfcc: np.ndarray, waveform: np.ndarray) -> tuple[float, str]:
-    """Returns (P(synthetic), artifact_type) from ECAPA-TDNN."""
-    assert _ecapa_model is not None
+def _branch_b(mfcc: np.ndarray, waveform: np.ndarray) -> tuple[float, str] | None:
+    """Returns (P(synthetic), artifact_type) only when verified ECAPA-TDNN weights are loaded."""
+    if not _ecapa_checkpoint_loaded or not isinstance(_ecapa_model, nn.Module):
+        return None
     dev = _device()
     labels = ["clean", "TTS", "voice_conv", "replay"]
-
-    # If ECAPATDNN native module
-    if isinstance(_ecapa_model, nn.Module):
-        # mfcc shape: (40, T) -> add batch dim (1, 40, T)
-        t_mfcc = torch.tensor(mfcc, dtype=torch.float32).unsqueeze(0).to(dev)
-        with torch.no_grad():
-            probs = _ecapa_model(t_mfcc).cpu().numpy()[0]  # [clean, TTS, voice_conv, replay]
-        
-        # Determine acoustic distortion and synthetic likelihood
-        p_syn = float(np.sum(probs[1:]))
-        top_idx = int(np.argmax(probs))
-        # If clean is top but synthetic sum is high, flag top artifact
-        artifact = labels[top_idx] if top_idx != 0 else (labels[int(np.argmax(probs[1:])) + 1] if p_syn > 0.45 else "clean")
-        return float(np.clip(p_syn, 0.05, 0.98)), artifact
-
-    # SpeechBrain ECAPA fallback
-    try:
-        t_wav = torch.tensor(waveform, dtype=torch.float32).unsqueeze(0).to(dev)
-        with torch.no_grad():
-            emb = _ecapa_model.encode_batch(t_wav).squeeze().cpu().numpy()
-            norm = float(np.linalg.norm(emb))
-            p_syn = float(np.clip((norm % 1.0), 0.1, 0.9))
-            return p_syn, "TTS" if p_syn > 0.6 else "clean"
-    except Exception:
-        return 0.5, "clean"
+    t_mfcc = torch.tensor(mfcc, dtype=torch.float32).unsqueeze(0).to(dev)
+    with torch.no_grad():
+        probs = _ecapa_model(t_mfcc).cpu().numpy()[0]
+    p_syn = float(np.sum(probs[1:]))
+    top_idx = int(np.argmax(probs))
+    artifact = labels[top_idx] if top_idx != 0 else (labels[int(np.argmax(probs[1:])) + 1] if p_syn > 0.45 else "clean")
+    return float(np.clip(p_syn, 0.05, 0.98)), artifact
 
 
 @dataclass
@@ -257,35 +283,58 @@ class WindowResult:
     start_sec: float
     end_sec: float
     p_synthetic: float
-    artifact_type: str  # TTS | voice_conv | replay | clean
+    artifact_type: str  # TTS | voice_conv | replay | clean | spectral_heuristic
     verdict: Literal["real", "synthetic", "uncertain"]
-    p_branch_a: float = 0.0
-    p_branch_b: float = 0.0
+    p_branch_a: float | None = None
+    p_branch_b: float | None = None
+    mode: Literal["live", "heuristic"] = "heuristic"
 
 
 def infer_window(
     window: dict,
-    model_choice: Literal["ensemble", "distilwav2vec2", "ecapa_tdnn", "heuristic"] = "ensemble"
+    model_choice: Literal["ensemble", "distilwav2vec2", "ecapa_tdnn", "heuristic"] = "ensemble",
 ) -> WindowResult:
-    """Run specified model branches on a single preprocessed audio window."""
+    """Run verified checkpoints if loaded, otherwise honest spectral heuristic."""
     waveform: np.ndarray = window["waveform"]
     mfcc: np.ndarray = window["mfcc"]
 
     p_a = _branch_a(waveform)
-    p_b, artifact_type = _branch_b(mfcc, waveform)
+    b_res = _branch_b(mfcc, waveform)
+    p_b = b_res[0] if b_res is not None else None
+    b_artifact = b_res[1] if b_res is not None else "spectral_heuristic"
 
-    if model_choice == "distilwav2vec2":
-        fused = p_a
+    has_live_branch = (
+        (model_choice == "distilwav2vec2" and p_a is not None)
+        or (model_choice == "ecapa_tdnn" and p_b is not None)
+        or (model_choice == "ensemble" and (p_a is not None or p_b is not None))
+    )
+
+    if model_choice == "heuristic" or not has_live_branch:
+        mode: Literal["live", "heuristic"] = "heuristic"
+        fused = _spectral_heuristic(waveform)
+        artifact_type = "spectral_heuristic"
+    elif model_choice == "distilwav2vec2":
+        mode = "live"
+        fused = p_a  # type: ignore[assignment]
+        artifact_type = "spoof_transformer"
     elif model_choice == "ecapa_tdnn":
-        fused = p_b
-    elif model_choice == "heuristic":
-        flatness = float(window.get("flatness", np.array([0.05])).mean())
-        fused = float(np.clip(flatness * 18.0, 0.05, 0.95))
-    else:  # ensemble
-        fused = WEIGHT_A * p_a + WEIGHT_B * p_b
+        mode = "live"
+        fused = p_b  # type: ignore[assignment]
+        artifact_type = b_artifact
+    else:
+        mode = "live"
+        if p_a is not None and p_b is not None:
+            fused = WEIGHT_A * p_a + WEIGHT_B * p_b
+            artifact_type = b_artifact
+        elif p_a is not None:
+            fused = p_a
+            artifact_type = "spoof_transformer"
+        else:
+            fused = p_b  # type: ignore[assignment]
+            artifact_type = b_artifact
 
     if fused > THRESHOLD_SYNTHETIC:
-        verdict = "synthetic"
+        verdict: Literal["real", "synthetic", "uncertain"] = "synthetic"
     elif fused > THRESHOLD_UNCERTAIN_LOW:
         verdict = "uncertain"
     else:
@@ -298,57 +347,60 @@ def infer_window(
         p_synthetic=round(fused, 4),
         artifact_type=artifact_type,
         verdict=verdict,
-        p_branch_a=round(p_a, 4),
-        p_branch_b=round(p_b, 4),
+        p_branch_a=round(p_a, 4) if p_a is not None else None,
+        p_branch_b=round(p_b, 4) if p_b is not None else None,
+        mode=mode,
     )
 
 
 @dataclass
 class AudioResult:
     verdict: Literal["real", "synthetic", "uncertain"]
-    verdict_code: str          # e.g. "SYNTHETIC_TTS"
-    confidence: float
-    confidence_tier: Literal["high", "medium", "low"]
+    verdict_code: str
+    confidence: float | None
+    confidence_tier: Literal["high", "medium", "low", "unknown"]
     flagged_segments: list[dict]
-    confidence_track: list[float]  # detailed per-window score track
+    confidence_track: list[float]
     artifact_type: str
-    model_comparison: dict[str, float]  # comparison across all models
+    model_comparison: dict[str, float | None]
     device_info: dict[str, Any] = field(default_factory=get_device_info)
+    mode: Literal["live", "heuristic"] = "heuristic"
+    model_id: str = "acoustic-spectral-heuristic"
+    model_hash: str = "none"
 
 
 def aggregate_windows(
     window_results: list[WindowResult],
-    model_choice: str = "ensemble"
+    model_choice: str = "ensemble",
 ) -> AudioResult:
-    """Aggregate per-window results → single file-level verdict + comparative metrics."""
+    """Aggregate per-window results. In heuristic mode, emit confidence=None (never uncalibrated probabilities)."""
     if not window_results:
         return AudioResult(
             verdict="uncertain",
             verdict_code="UNCERTAIN",
-            confidence=0.5,
-            confidence_tier="low",
+            confidence=None,
+            confidence_tier="unknown",
             flagged_segments=[],
             confidence_track=[],
             artifact_type="unknown",
-            model_comparison={"ensemble": 0.5, "distilwav2vec2": 0.5, "ecapa_tdnn": 0.5},
+            model_comparison={"ensemble": None, "distilwav2vec2": None, "ecapa_tdnn": None},
+            mode="heuristic",
+            model_id="acoustic-spectral-heuristic",
+            model_hash="none",
         )
 
+    is_live = all(w.mode == "live" for w in window_results) and (
+        _wav2vec_checkpoint_loaded or _ecapa_checkpoint_loaded
+    )
     scores = [w.p_synthetic for w in window_results]
-    scores_a = [w.p_branch_a for w in window_results]
-    scores_b = [w.p_branch_b for w in window_results]
+    scores_a = [w.p_branch_a for w in window_results if w.p_branch_a is not None]
+    scores_b = [w.p_branch_b for w in window_results if w.p_branch_b is not None]
 
     mean_score = float(np.mean(scores))
     max_score = float(np.max(scores))
 
-    # Comparative model confidence summary
-    comparison = {
-        "ensemble": round(float(np.mean(scores)), 4),
-        "distilwav2vec2": round(float(np.mean(scores_a)), 4),
-        "ecapa_tdnn": round(float(np.mean(scores_b)), 4),
-    }
-
     if max_score > THRESHOLD_SYNTHETIC:
-        verdict = "synthetic"
+        verdict: Literal["real", "synthetic", "uncertain"] = "synthetic"
     elif max_score > THRESHOLD_UNCERTAIN_LOW:
         verdict = "uncertain"
     else:
@@ -356,15 +408,6 @@ def aggregate_windows(
 
     non_clean = [w.artifact_type for w in window_results if w.artifact_type != "clean"]
     artifact_type = max(set(non_clean), key=non_clean.count) if non_clean else "clean"
-
-    confidence = round(float(np.clip(mean_score if verdict != "real" else (1.0 - mean_score), 0.0, 1.0)), 4)
-
-    if confidence >= 0.8:
-        tier = "high"
-    elif confidence >= 0.5:
-        tier = "medium"
-    else:
-        tier = "low"
 
     verdict_code = {
         "synthetic": f"SYNTHETIC_{artifact_type.upper()}",
@@ -376,7 +419,8 @@ def aggregate_windows(
         {
             "start_sec": w.start_sec,
             "end_sec": w.end_sec,
-            "p_synthetic": w.p_synthetic,
+            "p_synthetic": w.p_synthetic if w.mode == "live" else None,
+            "heuristic_score": w.p_synthetic,
             "type": w.artifact_type,
             "verdict": w.verdict,
         }
@@ -384,14 +428,50 @@ def aggregate_windows(
         if w.verdict != "real"
     ]
 
+    if is_live:
+        conf_val: float = round(
+            float(np.clip(mean_score if verdict != "real" else (1.0 - mean_score), 0.0, 1.0)), 4
+        )
+        tier: Literal["high", "medium", "low", "unknown"] = (
+            "high" if conf_val >= 0.8 else ("medium" if conf_val >= 0.5 else "low")
+        )
+        comparison: dict[str, float | None] = {
+            "ensemble": round(mean_score, 4),
+            "distilwav2vec2": round(float(np.mean(scores_a)), 4) if scores_a else None,
+            "ecapa_tdnn": round(float(np.mean(scores_b)), 4) if scores_b else None,
+        }
+        return AudioResult(
+            verdict=verdict,
+            verdict_code=verdict_code,
+            confidence=conf_val,
+            confidence_tier=tier,
+            flagged_segments=flagged,
+            confidence_track=scores,
+            artifact_type=artifact_type,
+            model_comparison=comparison,
+            device_info=get_device_info(),
+            mode="live",
+            model_id=_loaded_model_id,
+            model_hash=_loaded_model_hash,
+        )
+
+    # Honest heuristic mode: never emit an uncalibrated ML confidence number
     return AudioResult(
         verdict=verdict,
         verdict_code=verdict_code,
-        confidence=confidence,
-        confidence_tier=tier,
+        confidence=None,
+        confidence_tier="unknown",
         flagged_segments=flagged,
-        confidence_track=scores,
+        confidence_track=[],
         artifact_type=artifact_type,
-        model_comparison=comparison,
+        model_comparison={
+            "ensemble": None,
+            "distilwav2vec2": None,
+            "ecapa_tdnn": None,
+            "heuristic_mean": round(mean_score, 4),
+        },
         device_info=get_device_info(),
+        mode="heuristic",
+        model_id="acoustic-spectral-heuristic",
+        model_hash="none",
     )

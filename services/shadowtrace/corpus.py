@@ -13,19 +13,24 @@ import logging
 import os
 import random
 import uuid
-from typing import Dict, List, Optional
+from typing import Any
 
 import numpy as np
 
+from services.shadowtrace.network.graph import add_actor_edge, add_actor_node
+from services.shadowtrace.stylometry.features import extract_fingerprint, fit_tfidf
+from services.shadowtrace.stylometry.vectorstore import get_actor, upsert_actor
+from shared.bounded_store import BoundedTTLStore
 from shared.schemas import CriminalActorProfile
-from stylometry.features import extract_fingerprint, fit_tfidf
-from stylometry.vectorstore import upsert_actor
-from network.graph import add_actor_node, add_actor_edge
 
 logger = logging.getLogger(__name__)
 
-# In-memory registry of full CriminalActorProfile models
-_actor_profiles: Dict[str, CriminalActorProfile] = {}
+# Bounded in-memory registry of CriminalActorProfile models
+_actor_profiles = BoundedTTLStore(
+    ttl_seconds=float(os.getenv("SHADOWTRACE_STORE_TTL", "86400")),
+    max_entries=int(os.getenv("SHADOWTRACE_MAX_ACTORS", "5000")),
+    max_bytes=int(os.getenv("SHADOWTRACE_STORE_MAX_BYTES", str(32 * 1024 * 1024))),
+)
 
 # Archetype sample texts
 # Rich archetype and public PAN@CLEF / Darknet text corpus
@@ -73,7 +78,7 @@ ARCHETYPE_TEXT_CORPUS = {
     ],
 }
 
-ARCHETYPE_METADATA = {
+ARCHETYPE_METADATA: dict[str, dict[str, Any]] = {
     "investment_fraudster": {
         "platforms": ["telegram", "whatsapp", "instagram", "dread"],
         "timezone": "UTC+3",
@@ -115,17 +120,14 @@ ARCHETYPE_METADATA = {
 
 def register_actor_profile(profile: CriminalActorProfile) -> None:
     """Register profile in memory cache."""
-    global _actor_profiles
     _actor_profiles[str(profile.actor_id)] = profile
 
 
 def add_sample_to_actor(actor_id: str, text: str) -> dict:
     """Add a new text sample to a known actor, update their centroid fingerprint and graph."""
-    global _actor_profiles
     profile = _actor_profiles.get(actor_id)
     if not profile:
         # Fallback to vectorstore record reconstruction
-        from stylometry.vectorstore import get_actor
         rec = get_actor(actor_id)
         if rec:
             profile = CriminalActorProfile(
@@ -153,7 +155,6 @@ def add_sample_to_actor(actor_id: str, text: str) -> dict:
     profile.linguistic_features["sample_count"] = len(samples)
 
     # Re-calculate vector embedding in vector store
-    from stylometry.vectorstore import get_actor
     rec = get_actor(actor_id)
     if rec is not None:
         # Exponential moving centroid
@@ -236,11 +237,10 @@ def _generate_synthetic_actor(archetype: str, index: int) -> tuple[CriminalActor
 
 def load_synthetic_corpus(n: int = 30) -> int:
     """Populate vectorstore and network graph with synthetic actor profiles."""
-    global _actor_profiles
     archetypes = list(ARCHETYPE_TEXT_CORPUS.keys())
     
-    all_texts: List[str] = []
-    actor_items: List[tuple[CriminalActorProfile, str]] = []
+    all_texts: list[str] = []
+    actor_items: list[tuple[CriminalActorProfile, str]] = []
 
     for i in range(n):
         arch = archetypes[i % len(archetypes)]
@@ -252,7 +252,7 @@ def load_synthetic_corpus(n: int = 30) -> int:
     fit_tfidf(all_texts)
 
     # Upsert actors into vectorstore, graph, and profile registry
-    previous_profile: Optional[CriminalActorProfile] = None
+    previous_profile: CriminalActorProfile | None = None
     for profile, text in actor_items:
         actor_id_str = str(profile.actor_id)
         _actor_profiles[actor_id_str] = profile
@@ -301,12 +301,12 @@ def load_synthetic_corpus(n: int = 30) -> int:
     return len(_actor_profiles)
 
 
-def get_actor_profile(actor_id: str) -> Optional[CriminalActorProfile]:
+def get_actor_profile(actor_id: str) -> CriminalActorProfile | None:
     """Retrieve full CriminalActorProfile by actor_id."""
     return _actor_profiles.get(actor_id)
 
 
-def get_all_profiles() -> List[CriminalActorProfile]:
+def get_all_profiles() -> list[CriminalActorProfile]:
     """Return all loaded CriminalActorProfiles."""
     return list(_actor_profiles.values())
 

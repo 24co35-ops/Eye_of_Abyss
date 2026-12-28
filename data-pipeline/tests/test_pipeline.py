@@ -11,21 +11,13 @@ from pathlib import Path
 import networkx as nx
 import pytest
 
-# Ensure data-pipeline and project root are in sys.path
-_PIPELINE_ROOT = Path(__file__).resolve().parents[1]
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(_PIPELINE_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PIPELINE_ROOT))
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
-
-from core.actor_generator import generate_actor_profile, generate_actor_profiles, ARCHETYPE_CONFIGS
-from core.complaint_generator import generate_complaints
-from core.text_generator import generate_forum_posts
-from core.transaction_generator import generate_transactions
-from exporters.chaineye_exporter import export_chaineye_data
-from exporters.graph_exporter import export_actor_graph
-from exporters.shadowtrace_exporter import export_shadowtrace_corpus
+from data_pipeline.core.actor_generator import generate_actor_profile, generate_actor_profiles, ARCHETYPE_CONFIGS
+from data_pipeline.core.complaint_generator import generate_complaints
+from data_pipeline.core.text_generator import generate_forum_posts
+from data_pipeline.core.transaction_generator import generate_transactions
+from data_pipeline.exporters.chaineye_exporter import export_chaineye_data
+from data_pipeline.exporters.graph_exporter import export_actor_graph
+from data_pipeline.exporters.shadowtrace_exporter import export_shadowtrace_corpus
 from shared.schemas import CriminalActorProfile
 
 
@@ -130,7 +122,8 @@ def test_cli_execution():
     with tempfile.TemporaryDirectory() as tmpdir:
         cmd = [
             sys.executable,
-            str(_PIPELINE_ROOT / "main.py"),
+            "-m",
+            "data_pipeline.main",
             "generate",
             "--count", "10",
             "--archetypes", "investment_fraudster", "darknet_vendor",

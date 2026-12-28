@@ -17,18 +17,13 @@ import time
 from pathlib import Path
 from typing import Dict, List
 
-# Ensure project root is in sys.path
-_ROOT = Path(__file__).resolve().parents[1]
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
-
-from core.actor_generator import generate_actor_profiles
-from core.complaint_generator import generate_complaints
-from core.text_generator import generate_forum_posts
-from core.transaction_generator import generate_transactions
-from exporters.chaineye_exporter import export_chaineye_data
-from exporters.graph_exporter import export_actor_graph
-from exporters.shadowtrace_exporter import export_shadowtrace_corpus
+from data_pipeline.core.actor_generator import generate_actor_profiles
+from data_pipeline.core.complaint_generator import generate_complaints
+from data_pipeline.core.text_generator import generate_forum_posts
+from data_pipeline.core.transaction_generator import generate_transactions
+from data_pipeline.exporters.chaineye_exporter import export_chaineye_data
+from data_pipeline.exporters.graph_exporter import export_actor_graph
+from data_pipeline.exporters.shadowtrace_exporter import export_shadowtrace_corpus
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("data-pipeline")

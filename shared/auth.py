@@ -5,11 +5,14 @@ Roles: OWNER > SUPERVISOR > INVESTIGATOR > VIEWER
 
 from __future__ import annotations
 
+import hashlib
 import os
-from datetime import datetime, timedelta, timezone
+import time
+from collections import OrderedDict
+from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Annotated, Optional
-from uuid import UUID, uuid4
+from typing import Annotated
+from uuid import uuid4
 
 from fastapi import Depends, HTTPException, WebSocket, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -22,7 +25,8 @@ except ImportError:  # pragma: no cover
 
 # ── JWT Provider (python-jose -> PyJWT -> pure Python stdlib HMAC-SHA256) ──
 try:
-    from jose import JWTError, jwt as _jwt_mod
+    from jose import JWTError
+    from jose import jwt as _jwt_mod
     def _encode_jwt(claims: dict, secret: str, algorithm: str) -> str:
         return _jwt_mod.encode(claims, secret, algorithm=algorithm)
     def _decode_jwt(token: str, secret: str, algorithms: list[str]) -> dict:
@@ -65,7 +69,7 @@ except ImportError:
             if "exp" in c_copy and isinstance(c_copy["exp"], datetime):
                 c_copy["exp"] = int(c_copy["exp"].timestamp())
             p_b64 = _b64url_encode(json.dumps(c_copy, separators=(",", ":"), default=str).encode("utf-8"))
-            sig = hmac.new(secret.encode("utf-8"), f"{h_b64}.{p_b64}".encode("utf-8"), hashlib.sha256).digest()
+            sig = hmac.new(secret.encode("utf-8"), f"{h_b64}.{p_b64}".encode(), hashlib.sha256).digest()
             s_b64 = _b64url_encode(sig)
             return f"{h_b64}.{p_b64}.{s_b64}"
 
@@ -74,7 +78,7 @@ except ImportError:
             if len(parts) != 3:
                 raise JWTError("Invalid JWT token format")
             h_b64, p_b64, s_b64 = parts
-            expected_sig = hmac.new(secret.encode("utf-8"), f"{h_b64}.{p_b64}".encode("utf-8"), hashlib.sha256).digest()
+            expected_sig = hmac.new(secret.encode("utf-8"), f"{h_b64}.{p_b64}".encode(), hashlib.sha256).digest()
             actual_sig = _b64url_decode(s_b64)
             if not hmac.compare_digest(expected_sig, actual_sig):
                 raise JWTError("Signature verification failed")
@@ -118,10 +122,11 @@ bearer  = HTTPBearer(auto_error=False)
 # ── Token Revocation Store ───────────────────────────────────────────────────
 
 class RefreshTokenData:
-    """Holds sub and jti. Unpacks as (sub, jti) and stringifies as sub for compatibility."""
-    def __init__(self, sub: str, jti: str):
+    """Holds sub, jti, and token family ID. Unpacks as (sub, jti) for compatibility."""
+    def __init__(self, sub: str, jti: str, fam: str | None = None):
         self.sub = str(sub)
         self.jti = str(jti)
+        self.fam = str(fam or jti)
 
     def __iter__(self):
         return iter((self.sub, self.jti))
@@ -130,42 +135,133 @@ class RefreshTokenData:
         return self.sub
 
     def __repr__(self):
-        return f"RefreshTokenData(sub='{self.sub}', jti='{self.jti}')"
+        return f"RefreshTokenData(sub='{self.sub}', jti='{self.jti}', fam='{self.fam}')"
 
 
-_REVOKED_JTIS: set[str] = set()
+_REVOKED_JTIS: OrderedDict[str, float] = OrderedDict()
+_CONSUMED_JTIS: OrderedDict[str, float] = OrderedDict()
+_REVOKED_FAMILIES: OrderedDict[str, float] = OrderedDict()
+_MAX_REVOCATION_ENTRIES = 10_000
+
+
+def _mem_put(store: OrderedDict[str, float], key: str, ttl_seconds: int) -> None:
+    now = time.time()
+    store[key] = now + ttl_seconds
+    store.move_to_end(key)
+    while len(store) > _MAX_REVOCATION_ENTRIES:
+        store.popitem(last=False)
+
+
+def _mem_has(store: OrderedDict[str, float], key: str) -> bool:
+    exp = store.get(key)
+    if exp is None:
+        return False
+    if exp <= time.time():
+        store.pop(key, None)
+        return False
+    return True
+
+
+def _get_redis_client():
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if not redis_url:
+        return None
+    import redis
+    return redis.from_url(redis_url, socket_timeout=1.5, socket_connect_timeout=1.5)
 
 
 def revoke_token(jti: str, ttl_seconds: int = 7 * 86400) -> None:
-    """Revoke a refresh token by JTI across all replicas via Redis with memory fallback."""
+    """Revoke a refresh token by JTI; fails closed if REDIS_URL is configured and unreachable."""
     if not jti:
         return
-    _REVOKED_JTIS.add(jti)
-    redis_url = os.getenv("REDIS_URL")
-    if redis_url:
+    _mem_put(_REVOKED_JTIS, jti, ttl_seconds)
+    r = _get_redis_client()
+    if r is not None:
         try:
-            import redis
-            r = redis.from_url(redis_url)
-            r.setex(f"eob:revoked:{jti}", ttl_seconds, "1")
-        except Exception:
-            pass
+            r.set(f"eob:revoked:{jti}", "1", ex=ttl_seconds)
+        except Exception as exc:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Token revocation store unavailable: {exc}",
+            ) from exc
 
 
 def is_token_revoked(jti: str) -> bool:
-    """Check whether a token JTI has been revoked."""
+    """Check whether a token JTI has been revoked; fails closed when Redis is unreachable."""
     if not jti:
         return False
-    if jti in _REVOKED_JTIS:
+    if _mem_has(_REVOKED_JTIS, jti):
         return True
-    redis_url = os.getenv("REDIS_URL")
-    if redis_url:
+    r = _get_redis_client()
+    if r is not None:
         try:
-            import redis
-            r = redis.from_url(redis_url)
             return bool(r.exists(f"eob:revoked:{jti}"))
         except Exception:
-            pass
+            # Fail closed when Redis is configured but unreachable
+            return True
     return False
+
+
+def revoke_token_family(family_id: str, ttl_seconds: int = 7 * 86400) -> None:
+    """Revoke an entire refresh token rotation family upon detected reuse."""
+    if not family_id:
+        return
+    _mem_put(_REVOKED_FAMILIES, family_id, ttl_seconds)
+    r = _get_redis_client()
+    if r is not None:
+        try:
+            r.set(f"eob:rt_family_revoked:{family_id}", "1", ex=ttl_seconds)
+        except Exception as exc:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Token revocation store unavailable: {exc}",
+            ) from exc
+
+
+def is_family_revoked(family_id: str) -> bool:
+    """Check whether a refresh token family has been revoked; fails closed on Redis failure."""
+    if not family_id:
+        return False
+    if _mem_has(_REVOKED_FAMILIES, family_id):
+        return True
+    r = _get_redis_client()
+    if r is not None:
+        try:
+            return bool(r.exists(f"eob:rt_family_revoked:{family_id}"))
+        except Exception:
+            return True
+    return False
+
+
+def rotate_refresh_token(token_data: RefreshTokenData, ttl_seconds: int = 7 * 86400) -> str:
+    """Consume a refresh token jti once; second use revokes the entire family."""
+    fam = token_data.fam or token_data.jti
+    if is_family_revoked(fam):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Refresh token family has been revoked")
+
+    already_consumed = _mem_has(_CONSUMED_JTIS, token_data.jti)
+    r = _get_redis_client()
+    if r is not None:
+        try:
+            acquired = bool(r.set(f"eob:rt_used:{token_data.jti}", "1", ex=ttl_seconds, nx=True))
+            if not acquired:
+                already_consumed = True
+        except Exception as exc:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Refresh rotation store unavailable: {exc}",
+            ) from exc
+
+    if already_consumed or is_token_revoked(token_data.jti):
+        revoke_token_family(fam, ttl_seconds=ttl_seconds)
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token reuse detected; token family revoked",
+        )
+
+    _mem_put(_CONSUMED_JTIS, token_data.jti, ttl_seconds)
+    revoke_token(token_data.jti, ttl_seconds=ttl_seconds)
+    return fam
 
 # ── Password hashing provider (bcrypt native -> passlib -> stdlib pbkdf2) ─────
 try:
@@ -189,7 +285,8 @@ except ImportError:
         def verify_password(plain: str, hashed: str) -> bool:
             return _pwd_ctx.verify(plain, hashed)
     except Exception:
-        import hashlib, hmac
+        import hashlib
+        import hmac
         def hash_password(plain: str) -> str:
             salt = os.urandom(16).hex()
             dk = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt.encode("utf-8"), 100000)
@@ -225,7 +322,6 @@ try:
 
     class AuthBase(DeclarativeBase):
         """Separate declarative base so services that only need auth don't inherit case tables."""
-        pass
 
     class User(AuthBase):
         __tablename__ = "users"
@@ -236,8 +332,8 @@ try:
         role            = Column(String(20), nullable=False, default=Role.VIEWER.value)
         wallet_address  = Column(String(42), unique=True, nullable=True)  # 0x... ETH address
         is_active       = Column(Boolean, default=True, nullable=False)
-        created_at      = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
-        updated_at      = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+        created_at      = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False)
+        updated_at      = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC))
 except ImportError:
     AuthBase = None  # type: ignore
     User = None  # type: ignore
@@ -249,22 +345,23 @@ class TokenPayload(BaseModel):
     sub: str        # user_id as string
     role: str
     email: str = ""
-    exp: Optional[int] = None
+    exp: int | None = None
 
 
 def create_access_token(sub: str, role: str, email: str = "") -> str:
-    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_EXPIRE_MIN)
+    expire = datetime.now(UTC) + timedelta(minutes=ACCESS_EXPIRE_MIN)
     return _encode_jwt(
         {"sub": sub, "role": role, "email": email, "exp": int(expire.timestamp())},
         JWT_SECRET, algorithm=JWT_ALGORITHM,
     )
 
 
-def create_refresh_token(sub: str, jti: str | None = None) -> str:
-    expire = datetime.now(timezone.utc) + timedelta(days=REFRESH_EXPIRE_DAYS)
+def create_refresh_token(sub: str, jti: str | None = None, family_id: str | None = None) -> str:
+    expire = datetime.now(UTC) + timedelta(days=REFRESH_EXPIRE_DAYS)
     token_jti = jti or str(uuid4())
+    fam = family_id or token_jti
     return _encode_jwt(
-        {"sub": sub, "jti": token_jti, "exp": int(expire.timestamp())},
+        {"sub": sub, "jti": token_jti, "fam": fam, "exp": int(expire.timestamp())},
         JWT_REFRESH_SECRET, algorithm=JWT_ALGORITHM,
     )
 
@@ -278,13 +375,14 @@ def decode_access_token(token: str) -> TokenPayload:
 
 
 def decode_refresh_token(token: str) -> RefreshTokenData:
-    """Returns RefreshTokenData(sub, jti) from a valid, unrevoked refresh token."""
+    """Return RefreshTokenData(sub, jti, fam) from a valid, unrevoked refresh token."""
     try:
         data = _decode_jwt(token, JWT_REFRESH_SECRET, algorithms=[JWT_ALGORITHM])
         jti = data.get("jti", "")
-        if jti and is_token_revoked(jti):
+        fam = data.get("fam") or jti
+        if (fam and is_family_revoked(fam)) or (jti and is_token_revoked(jti)):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Refresh token has been revoked")
-        return RefreshTokenData(sub=data["sub"], jti=jti)
+        return RefreshTokenData(sub=data["sub"], jti=jti, fam=fam)
     except HTTPException:
         raise
     except (JWTError, Exception) as e:

@@ -37,10 +37,11 @@ function CaseFilesContent() {
   const requestedId = searchParams.get("id");
 
   const [cases, setCases] = useState<CaseRecord[]>(MOCK_CASES);
-  const [selectedCaseId, setSelectedCaseId] = useState<string>(requestedId || MOCK_CASES[0].caseId);
-  const [activeCase, setActiveCase] = useState<CaseRecord | null>(MOCK_CASES[0]);
+  const [selectedCaseId, setSelectedCaseId] = useState<string>(requestedId || MOCK_CASES[0]?.caseId || "");
+  const [activeCase, setActiveCase] = useState<CaseRecord | null>(MOCK_CASES[0] || null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Filters
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
@@ -122,13 +123,13 @@ function CaseFilesContent() {
   const handleApproveCase = async () => {
     if (!activeCase) return;
     setIsApproving(true);
+    setActionError(null);
     try {
       await api.cases.approve(activeCase.rawCaseId || activeCase.caseId, "Approved by Supervisor");
       await loadCaseDetails(selectedCaseId);
       setShowApprovalModal(false);
-    } catch {
-      setActiveCase({ ...activeCase, status: "READY_TO_ANCHOR" });
-      setShowApprovalModal(false);
+    } catch (err: any) {
+      setActionError(err?.message || "Failed to approve case");
     } finally {
       setIsApproving(false);
     }
@@ -138,20 +139,14 @@ function CaseFilesContent() {
   const handleAnchorCase = async () => {
     if (!activeCase) return;
     setIsAnchoring(true);
+    setActionError(null);
     try {
       const res = await api.cases.anchor(activeCase.rawCaseId || activeCase.caseId);
-      setAnchoredTx(res.tx_hash || "0x89f2a93c72e34159042b781e6b8c4d1194209581ec4529b4e073c683b5143a12");
+      setAnchoredTx(res.tx_hash || null);
       await loadCaseDetails(selectedCaseId);
       setShowAnchorModal(false);
-    } catch {
-      setAnchoredTx("0x89f2a93c72e34159042b781e6b8c4d1194209581ec4529b4e073c683b5143a12");
-      setActiveCase({
-        ...activeCase,
-        status: "ANCHORED",
-        txHash: "0x89f2a93c72e34159042b781e6b8c4d1194209581ec4529b4e073c683b5143a12",
-        ipfsCid: "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco",
-      });
-      setShowAnchorModal(false);
+    } catch (err: any) {
+      setActionError(err?.message || "Blockchain anchoring failed");
     } finally {
       setIsAnchoring(false);
     }
@@ -160,25 +155,25 @@ function CaseFilesContent() {
   // Quick Evidence Attachment
   const handleAttachEvidence = async () => {
     if (!activeCase) return;
+    setActionError(null);
     try {
       const payload = {
         module_id: attachModule,
-        verdict: { note: "Manual forensic artifact attachment", source: "Case Files Workspace" },
-        confidence: 0.92,
+        verdict: "Manual forensic artifact attachment",
+        confidence: null,
         artifacts: [
           {
-            artifact_id: crypto.randomUUID(),
-            artifact_type: "report",
-            uri: "s3://voiceguard-artifacts/evidence_bundle.json",
-            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            filename: "evidence_bundle.json",
+            file_type: "application/json",
+            description: "Manual forensic artifact attachment",
           },
         ],
       };
       await api.cases.submitEvidence(activeCase.rawCaseId || activeCase.caseId, payload);
       await loadCaseDetails(selectedCaseId);
       setShowAttachModal(false);
-    } catch {
-      setShowAttachModal(false);
+    } catch (err: any) {
+      setActionError(err?.message || "Failed to submit evidence");
     }
   };
 
@@ -403,22 +398,27 @@ function CaseFilesContent() {
                     <div>
                       <span className="text-text-muted block text-[9px]">ON-CHAIN ANCHOR TX</span>
                       <span className="text-signal hover:underline truncate block">
-                        {activeCase.txHash || "0x89f2a93c72e34159042b781e6b8c4d1194209581ec4529b4e073c683b5143a12"}
+                        {activeCase.txHash || "Not anchored"}
                       </span>
                     </div>
                     <div>
                       <span className="text-text-muted block text-[9px]">IPFS EVIDENCE CID</span>
                       <span className="text-gaze truncate block">
-                        {activeCase.ipfsCid || "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco"}
+                        {activeCase.ipfsCid || "Not pinned"}
                       </span>
                     </div>
                     <div>
                       <span className="text-text-muted block text-[9px]">SHA-256 PROOF HASH</span>
                       <span className="text-safe truncate block">
-                        {activeCase.evidenceHash || "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+                        {activeCase.evidenceHash || "Pending submission"}
                       </span>
                     </div>
                   </div>
+                  {actionError && (
+                    <div className="bg-red-950/60 border border-red-600 text-red-200 px-3 py-2 rounded-[4px] text-xs font-mono">
+                      {actionError}
+                    </div>
+                  )}
                 </div>
 
                 {/* Evidence Cards Stack */}

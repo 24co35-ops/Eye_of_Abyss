@@ -1,24 +1,24 @@
 """VoiceGuard __init__ — expose public API."""
+from .artifacts import generate_artifacts
 from .model import (
-    load_models,
-    infer_window,
+    ECAPATDNN,
+    AudioResult,
+    ECAPAStub,
+    WindowResult,
     aggregate_windows,
     get_device_info,
-    ECAPATDNN,
-    ECAPAStub,
-    AudioResult,
-    WindowResult,
+    infer_window,
+    load_models,
 )
-from .artifacts import generate_artifacts
 
 __all__ = [
-    "load_models",
-    "infer_window",
-    "aggregate_windows",
-    "get_device_info",
     "ECAPATDNN",
-    "ECAPAStub",
-    "generate_artifacts",
     "AudioResult",
+    "ECAPAStub",
     "WindowResult",
+    "aggregate_windows",
+    "generate_artifacts",
+    "get_device_info",
+    "infer_window",
+    "load_models",
 ]

@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Eye of Abyss — Developer & Operations helper script for Windows PowerShell
 .EXAMPLE

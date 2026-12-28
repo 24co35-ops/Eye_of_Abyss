@@ -14,62 +14,116 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import json
-import logging
 import os
-import sys
+import tempfile
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
-from typing import Annotated, Any, Literal, Optional
+from datetime import UTC, datetime
+from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+    WebSocketException,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
 
-# Shared package path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "shared")))
+from shared.auth import Role, TokenPayload, get_current_user, get_ws_user, require_role
+from shared.bounded_store import JobStore
+from shared.canonical import CANONICALIZATION_VERSION, canonical_sha256
+from shared.logging_config import setup_logger
+from shared.middleware import (
+    RateLimitMiddleware,
+    RequestBodyLimitMiddleware,
+    RequestLoggingMiddleware,
+    SecurityHeadersMiddleware,
+)
+from shared.observability import ServiceMetrics
+from shared.provenance import Provenance
+from shared.runtime_config import cors_origins, docs_kwargs
+from shared.schemas import Artifact, EvidenceObject
 
 try:
-    from shared.schemas import Artifact, EvidenceObject
-except ImportError:
-    from schemas import Artifact, EvidenceObject  # type: ignore
-
-try:
-    from shared.storage import ensure_buckets, upload_file as s3_upload_file
+    from shared.storage import ensure_buckets
+    from shared.storage import upload_file as s3_upload_file
     HAS_S3 = True
 except Exception:
     HAS_S3 = False
 
-from preprocessing import preprocess
-from inference import (
+from services.voiceguard.inference import (
     aggregate_windows,
     generate_artifacts,
     get_device_info,
     infer_window,
     load_models,
 )
+from services.voiceguard.preprocessing import N_MFCC, SAMPLE_RATE, preprocess
 
-try:
-    from shared.logging_config import setup_logger
-    from shared.middleware import SecurityHeadersMiddleware, RequestBodyLimitMiddleware, RateLimitMiddleware, RequestLoggingMiddleware
-    from shared.runtime_config import cors_origins, docs_kwargs
-    logger = setup_logger("voiceguard")
-except Exception:
-    logging.basicConfig(level=logging.INFO)
-    logger = logging.getLogger("voiceguard")
-    SecurityHeadersMiddleware = None
-    RequestBodyLimitMiddleware = None
-    RateLimitMiddleware = None
-    RequestLoggingMiddleware = None
-    cors_origins = lambda: ["http://localhost:3000"]
-    docs_kwargs = lambda: {}
+logger = setup_logger("voiceguard")
 
-# ── In-memory job store ───────────────────────────────────────────────────────
-# ponytail: dict is fast for local & demo; easily backs multi-model re-analysis
-_jobs: dict[str, dict] = {}
+# ── Bounded job store, concurrency & resource limits ──────────────────────────
+_JOB_TTL_SECONDS = float(os.getenv("VOICEGUARD_JOB_TTL_SECONDS", "3600"))
+_JOB_MAX_ENTRIES = int(os.getenv("VOICEGUARD_JOB_MAX_ENTRIES", "500"))
+_JOB_MAX_BYTES = int(os.getenv("VOICEGUARD_JOB_MAX_BYTES", str(128 * 1024 * 1024)))
+_jobs: JobStore = JobStore(ttl_seconds=_JOB_TTL_SECONDS, max_entries=_JOB_MAX_ENTRIES, max_bytes=_JOB_MAX_BYTES)
+
+_INFERENCE_WORKERS = int(os.getenv("VOICEGUARD_WORKERS", "4"))
+_INFERENCE_TIMEOUT = float(os.getenv("VOICEGUARD_INFERENCE_TIMEOUT", "60.0"))
+_MAX_QUEUE = int(os.getenv("VOICEGUARD_MAX_QUEUE", "16"))
+_USER_MAX_CONCURRENT = int(os.getenv("VOICEGUARD_USER_QUOTA", "4"))
+_WS_MAX_SECONDS = float(os.getenv("VOICEGUARD_WS_MAX_SECONDS", "300.0"))
+_WS_MAX_BYTES = int(os.getenv("VOICEGUARD_WS_MAX_BYTES", str(20 * 1024 * 1024)))
+
+_executor = ThreadPoolExecutor(max_workers=_INFERENCE_WORKERS, thread_name_prefix="vg-infer")
+_quota_lock = threading.Lock()
+_inflight_total = 0
+_inflight_per_user: dict[str, int] = {}
+
+_metrics = ServiceMetrics("voiceguard")
+_metrics.register_store("jobs", _jobs)
+_metrics.register_gauge("inflight_inference", lambda: _inflight_total)
+_metrics.register_gauge("executor_max_workers", lambda: _INFERENCE_WORKERS)
+
+
+def _acquire_slot(user_sub: str) -> None:
+    global _inflight_total
+    with _quota_lock:
+        if _inflight_total >= _MAX_QUEUE:
+            raise HTTPException(
+                status_code=429,
+                detail="VoiceGuard inference queue saturated; retry shortly",
+            )
+        user_count = _inflight_per_user.get(user_sub, 0)
+        if user_count >= _USER_MAX_CONCURRENT:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Per-user concurrency quota ({_USER_MAX_CONCURRENT}) exceeded; retry shortly",
+            )
+        _inflight_total += 1
+        _inflight_per_user[user_sub] = user_count + 1
+
+
+def _release_slot(user_sub: str) -> None:
+    global _inflight_total
+    with _quota_lock:
+        _inflight_total = max(0, _inflight_total - 1)
+        remaining = _inflight_per_user.get(user_sub, 0) - 1
+        if remaining <= 0:
+            _inflight_per_user.pop(user_sub, None)
+        else:
+            _inflight_per_user[user_sub] = remaining
 
 
 @asynccontextmanager
@@ -97,7 +151,7 @@ if SecurityHeadersMiddleware:
     if RequestBodyLimitMiddleware:
         app.add_middleware(RequestBodyLimitMiddleware)
     app.add_middleware(RateLimitMiddleware)
-    app.add_middleware(RequestLoggingMiddleware)
+    app.add_middleware(RequestLoggingMiddleware, metrics=_metrics)
 
 app.add_middleware(
     CORSMiddleware,
@@ -107,9 +161,8 @@ app.add_middleware(
     allow_credentials=True,
 )
 
-# Auth — JWT required on analysis endpoints
-from auth import Role, TokenPayload, get_current_user, require_role  # noqa: E402
 CurrentUser = Annotated[TokenPayload, Depends(get_current_user)]
+InvestigatorUser = Annotated[TokenPayload, Depends(require_role(Role.INVESTIGATOR, Role.SUPERVISOR, Role.OWNER))]
 
 
 @app.get("/ready", tags=["ops"])
@@ -125,11 +178,6 @@ def ready():
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
-
-def _compute_hash(payload: dict) -> str:
-    raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
-    return "0x" + hashlib.sha256(raw).hexdigest()
-
 
 def _store_artifacts_safely(
     job_id: str,
@@ -200,26 +248,47 @@ def _store_artifacts_safely(
 
 def _build_evidence(
     job_id: str,
-    case_id: Optional[str],
+    case_id: str | None,
     officer_id: str,
     audio_result,
     artifacts: list[Artifact],
+    model_choice: str = "ensemble",
 ) -> dict:
-    """Construct canonical EvidenceObject payload dict."""
-    now = datetime.now(timezone.utc)
+    """Construct canonical EvidenceObject payload dict with Provenance."""
+    now = datetime.now(UTC)
     try:
         case_uuid = uuid.UUID(case_id) if case_id else uuid.uuid4()
     except Exception:
         case_uuid = uuid.uuid4()
 
+    prov = Provenance(
+        mode=audio_result.mode,
+        provider=f"voiceguard.{model_choice}",
+        model_id=audio_result.model_id,
+        model_hash=audio_result.model_hash,
+        canonicalization_version=CANONICALIZATION_VERSION,
+        tool_version="1.0.0",
+    )
+
     payload = {
         "flagged_segments": audio_result.flagged_segments,
         "confidence_track": audio_result.confidence_track,
         "artifact_type": audio_result.artifact_type,
-        "window_count": len(audio_result.confidence_track),
+        "window_count": len(audio_result.flagged_segments) if not audio_result.confidence_track else len(audio_result.confidence_track),
         "model_comparison": audio_result.model_comparison,
         "device_info": audio_result.device_info,
     }
+
+    if audio_result.confidence is None:
+        verdict_str = (
+            f"[HEURISTIC] Audio screening result: {audio_result.verdict.upper()} — "
+            f"{audio_result.artifact_type} (no calibrated confidence without trained checkpoint)"
+        )
+    else:
+        verdict_str = (
+            f"{'Synthetic' if audio_result.verdict == 'synthetic' else 'Real'} voice — "
+            f"{audio_result.artifact_type} ({audio_result.confidence * 100:.1f}% conf)"
+        )
 
     ev = EvidenceObject(
         evidence_id=uuid.UUID(job_id) if len(job_id) == 36 else uuid.uuid4(),
@@ -227,61 +296,181 @@ def _build_evidence(
         module_id="voiceguard",
         created_at=now,
         created_by=officer_id,
-        verdict=f"{'Synthetic' if audio_result.verdict == 'synthetic' else 'Real'} voice — {audio_result.artifact_type} ({audio_result.confidence*100:.1f}% conf)",
+        verdict=verdict_str,
         verdict_code=audio_result.verdict_code,
         confidence=audio_result.confidence,
         confidence_tier=audio_result.confidence_tier,
         payload=payload,
+        provenance=prov,
+        canonicalization_version=CANONICALIZATION_VERSION,
         artifacts=artifacts,
         submitted_by=officer_id,
         submitted_at=now,
     )
     ev_dict = ev.model_dump(mode="json")
-    ev_dict["hash_sha256"] = _compute_hash(ev_dict)
+    ev_dict["hash_sha256"] = canonical_sha256(ev_dict)
     return ev_dict
 
 
 # ── POST /analyze/file ────────────────────────────────────────────────────────
 
+async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> tuple[tempfile.SpooledTemporaryFile, bytes]:
+    """Stream uploaded audio in chunks into a SpooledTemporaryFile, aborting cleanly if oversized."""
+    spooled = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024)
+    total = 0
+    chunk_size = 64 * 1024
+    try:
+        while True:
+            chunk = await file.read(chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(status_code=413, detail="File exceeds 50 MB limit")
+            spooled.write(chunk)
+        spooled.seek(0)
+        data = spooled.read()
+        return spooled, data
+    except Exception:
+        spooled.close()
+        raise
+
+
 @app.post("/analyze/file", tags=["inference"])
 async def analyze_file(
+    user: InvestigatorUser,
     file: UploadFile = File(...),
-    case_id: Optional[str] = Form(None),
+    case_id: str | None = Form(None),
     officer_id: str = Form("INVESTIGATOR_VG_01"),
     model: Literal["ensemble", "distilwav2vec2", "ecapa_tdnn", "heuristic"] = Form("ensemble"),
 ):
     """Upload an audio file (WAV/MP3/FLAC/M4A ≤50MB) for deepfake detection."""
     MAX_BYTES = 50 * 1024 * 1024
-    data = await file.read()
-    if len(data) > MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File exceeds 50 MB limit")
-
+    _acquire_slot(user.sub)
+    spooled: tempfile.SpooledTemporaryFile | None = None
+    data: bytes | None = None
     try:
-        from shared.storage import validate_file_content, scan_for_malware
-        validate_file_content(data, file.filename or "audio.wav")
-        scan_for_malware(data, file.filename or "audio.wav")
-    except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
-    except Exception:
-        pass
-
-    job_id = str(uuid.uuid4())
-    _jobs[job_id] = {"status": "processing", "raw_data": data, "filename": file.filename}
-
-    loop = asyncio.get_event_loop()
-
-    def _run():
+        spooled, data = await _read_upload_bounded(file, MAX_BYTES)
         try:
-            windows = preprocess(data, file.filename or "")
-            if not windows:
-                _jobs[job_id] = {"status": "error", "detail": "No audio windows extracted"}
-                return
-            
-            results = [infer_window(w, model_choice=model) for w in windows]
-            audio_result = aggregate_windows(results, model_choice=model)
-            mfcc_b64, mel_b64 = generate_artifacts(windows)
+            from shared.storage import scan_for_malware, validate_file_content
+            validate_file_content(data, file.filename or "audio.wav")
+            scan_for_malware(data, file.filename or "audio.wav")
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        except Exception:
+            pass
 
-            artifacts = _store_artifacts_safely(
+        job_id = str(uuid.uuid4())
+        _jobs.set(job_id, {"status": "processing", "filename": file.filename})
+        loop = asyncio.get_running_loop()
+
+        async def _run_pipeline():
+            windows = await loop.run_in_executor(_executor, preprocess, data, file.filename or "")
+            if not windows:
+                _jobs.set(job_id, {"status": "error", "detail": "No audio windows extracted"})
+                return None
+
+            # Parallelise window inference across the bounded executor
+            window_tasks = [
+                loop.run_in_executor(_executor, infer_window, w, model)
+                for w in windows
+            ]
+            results = await asyncio.gather(*window_tasks)
+            audio_result = await loop.run_in_executor(_executor, aggregate_windows, results, model)
+            mfcc_b64, mel_b64 = await loop.run_in_executor(_executor, generate_artifacts, windows)
+
+            artifacts = await loop.run_in_executor(
+                _executor,
+                lambda: _store_artifacts_safely(
+                    job_id=job_id,
+                    raw_audio=data,
+                    mfcc_b64=mfcc_b64,
+                    mel_b64=mel_b64,
+                    analysis_dict={
+                        "verdict": audio_result.verdict,
+                        "confidence": audio_result.confidence,
+                        "model_comparison": audio_result.model_comparison,
+                        "flagged_segments": audio_result.flagged_segments,
+                    },
+                ),
+            )
+            ev = _build_evidence(job_id, case_id, officer_id, audio_result, artifacts, model_choice=model)
+            # Never retain raw_data or windows after request completion (Invariant I7)
+            _jobs.set(
+                job_id,
+                {
+                    "status": "completed",
+                    "evidence": ev,
+                    "model": model,
+                },
+            )
+            return ev
+
+        try:
+            await asyncio.wait_for(_run_pipeline(), timeout=_INFERENCE_TIMEOUT)
+        except TimeoutError:
+            _metrics.record_provider(ok=False)
+            _jobs.set(job_id, {"status": "error", "detail": f"Inference timed out after {_INFERENCE_TIMEOUT}s"})
+            raise HTTPException(status_code=504, detail="Inference timed out")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _metrics.record_provider(ok=False)
+            logger.exception("analyze_file error: %s", exc)
+            _jobs.set(job_id, {"status": "error", "detail": str(exc)})
+            return {"job_id": job_id, "status": "error", "model_used": model, "evidence": None}
+
+        _metrics.record_provider(ok=True)
+        stored_job = _jobs.get(job_id) or {}
+        return {
+            "job_id": job_id,
+            "status": stored_job.get("status", "error"),
+            "model_used": model,
+            "evidence": stored_job.get("evidence"),
+        }
+    finally:
+        data = None
+        if spooled is not None:
+            spooled.close()
+        _release_slot(user.sub)
+
+
+# ── POST /analyze/reanalyze/{job_id} ──────────────────────────────────────────
+
+@app.post("/analyze/reanalyze/{job_id}", tags=["inference"])
+async def reanalyze_job(
+    job_id: str,
+    user: InvestigatorUser,
+    file: UploadFile | None = File(None),
+    model: Literal["ensemble", "distilwav2vec2", "ecapa_tdnn", "heuristic"] = Query("ensemble"),
+    case_id: str | None = Query(None),
+    officer_id: str = Query("INVESTIGATOR_VG_01"),
+):
+    """Re-analyze an existing job; requires re-uploading audio since raw audio is never retained."""
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if file is None:
+        raise HTTPException(
+            status_code=410,
+            detail="Raw uploaded audio is never retained after request completion; re-upload the audio file to re-analyze.",
+        )
+
+    _acquire_slot(user.sub)
+    spooled: tempfile.SpooledTemporaryFile | None = None
+    data: bytes | None = None
+    try:
+        spooled, data = await _read_upload_bounded(file, 50 * 1024 * 1024)
+        loop = asyncio.get_running_loop()
+        windows = await loop.run_in_executor(_executor, preprocess, data, file.filename or "")
+        if not windows:
+            raise HTTPException(status_code=400, detail="Cannot re-analyze: no audio windows extracted")
+        results = await asyncio.gather(*(loop.run_in_executor(_executor, infer_window, w, model) for w in windows))
+        audio_result = await loop.run_in_executor(_executor, aggregate_windows, results, model)
+        mfcc_b64, mel_b64 = await loop.run_in_executor(_executor, generate_artifacts, windows)
+        artifacts = await loop.run_in_executor(
+            _executor,
+            lambda: _store_artifacts_safely(
                 job_id=job_id,
                 raw_audio=data,
                 mfcc_b64=mfcc_b64,
@@ -290,88 +479,30 @@ async def analyze_file(
                     "verdict": audio_result.verdict,
                     "confidence": audio_result.confidence,
                     "model_comparison": audio_result.model_comparison,
-                    "flagged_segments": audio_result.flagged_segments,
+                    "reanalyzed_with": model,
                 },
-            )
-
-            ev = _build_evidence(job_id, case_id, officer_id, audio_result, artifacts)
-            _jobs[job_id] = {
-                "status": "completed",
-                "evidence": ev,
-                "windows": windows,
-                "model": model,
-                "audio_result": audio_result,
-            }
-        except Exception as exc:
-            logger.exception("analyze_file error: %s", exc)
-            _jobs[job_id] = {"status": "error", "detail": str(exc)}
-
-    await loop.run_in_executor(None, _run)
-    status = _jobs[job_id]["status"]
-    return {
-        "job_id": job_id,
-        "status": status,
-        "model_used": model,
-        "evidence": _jobs[job_id].get("evidence"),
-    }
-
-
-# ── POST /analyze/reanalyze/{job_id} ──────────────────────────────────────────
-
-@app.post("/analyze/reanalyze/{job_id}", tags=["inference"])
-async def reanalyze_job(
-    job_id: str,
-    model: Literal["ensemble", "distilwav2vec2", "ecapa_tdnn", "heuristic"] = Query("ensemble"),
-    case_id: Optional[str] = Query(None),
-    officer_id: str = Query("INVESTIGATOR_VG_01"),
-):
-    """Re-analyze an existing job with a different model branch and compare scores."""
-    job = _jobs.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    windows = job.get("windows")
-    if not windows and "raw_data" in job:
-        windows = preprocess(job["raw_data"], job.get("filename", ""))
-        job["windows"] = windows
-
-    if not windows:
-        raise HTTPException(status_code=400, detail="Cannot re-analyze: audio windows unavailable")
-
-    results = [infer_window(w, model_choice=model) for w in windows]
-    audio_result = aggregate_windows(results, model_choice=model)
-    mfcc_b64, mel_b64 = generate_artifacts(windows)
-
-    artifacts = _store_artifacts_safely(
-        job_id=job_id,
-        raw_audio=job.get("raw_data", b""),
-        mfcc_b64=mfcc_b64,
-        mel_b64=mel_b64,
-        analysis_dict={
-            "verdict": audio_result.verdict,
-            "confidence": audio_result.confidence,
+            ),
+        )
+        ev = _build_evidence(job_id, case_id, officer_id, audio_result, artifacts, model_choice=model)
+        _jobs.set(job_id, {"status": "completed", "evidence": ev, "model": model})
+        return {
+            "job_id": job_id,
+            "status": "completed",
+            "model_used": model,
             "model_comparison": audio_result.model_comparison,
-            "reanalyzed_with": model,
-        },
-    )
-
-    ev = _build_evidence(job_id, case_id, officer_id, audio_result, artifacts)
-    _jobs[job_id]["evidence"] = ev
-    _jobs[job_id]["model"] = model
-
-    return {
-        "job_id": job_id,
-        "status": "completed",
-        "model_used": model,
-        "model_comparison": audio_result.model_comparison,
-        "evidence": ev,
-    }
+            "evidence": ev,
+        }
+    finally:
+        data = None
+        if spooled is not None:
+            spooled.close()
+        _release_slot(user.sub)
 
 
 # ── GET /analysis/{job_id} ────────────────────────────────────────────────────
 
 @app.get("/analysis/{job_id}", tags=["inference"])
-async def get_analysis(job_id: str):
+async def get_analysis(job_id: str, user: CurrentUser):
     """Poll job status. Returns EvidenceObject when completed."""
     job = _jobs.get(job_id)
     if job is None:
@@ -385,7 +516,7 @@ async def get_analysis(job_id: str):
 # ── GET /analysis/{job_id}/artifacts ─────────────────────────────────────────
 
 @app.get("/analysis/{job_id}/artifacts", tags=["inference"])
-async def get_artifacts(job_id: str):
+async def get_artifacts(job_id: str, user: CurrentUser):
     """Return artifact list (MFCC, spectrogram, original audio, and JSON)."""
     job = _jobs.get(job_id)
     if job is None:
@@ -399,30 +530,60 @@ async def get_artifacts(job_id: str):
 
 @app.websocket("/analyze/stream")
 async def analyze_stream(websocket: WebSocket):
-    """Real-time WebSocket stream with queue buffering and back-pressure."""
+    """Real-time WebSocket stream with queue buffering and pre-accept JWT verification."""
+    try:
+        ws_user = get_ws_user(websocket)
+    except HTTPException as exc:
+        raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION, reason=exc.detail)
     await websocket.accept()
-    logger.info("WebSocket /analyze/stream connected")
+    logger.info("WebSocket /analyze/stream connected user=%s", ws_user.sub)
 
     queue: asyncio.Queue[bytes | str] = asyncio.Queue(maxsize=100)
     chunk_index = 0
-    loop = asyncio.get_event_loop()
+    bytes_received = 0
+    started_at = time.monotonic()
+    loop = asyncio.get_running_loop()
     is_running = True
 
     async def _receiver():
-        nonlocal is_running
+        nonlocal is_running, bytes_received
         try:
             while is_running:
-                msg = await websocket.receive()
+                elapsed = time.monotonic() - started_at
+                remaining_sec = _WS_MAX_SECONDS - elapsed
+                if remaining_sec <= 0:
+                    await websocket.send_json({"error": "stream_duration_exceeded", "max_seconds": _WS_MAX_SECONDS})
+                    is_running = False
+                    await queue.put("EOF")
+                    break
+                try:
+                    msg = await asyncio.wait_for(websocket.receive(), timeout=remaining_sec)
+                except TimeoutError:
+                    await websocket.send_json({"error": "stream_duration_exceeded", "max_seconds": _WS_MAX_SECONDS})
+                    is_running = False
+                    await queue.put("EOF")
+                    break
                 if "text" in msg:
+                    bytes_received += len(msg["text"].encode("utf-8", errors="ignore"))
+                    if bytes_received > _WS_MAX_BYTES:
+                        await websocket.send_json({"error": "stream_bytes_exceeded", "max_bytes": _WS_MAX_BYTES})
+                        is_running = False
+                        await queue.put("EOF")
+                        break
                     if msg["text"] == "EOF":
                         await queue.put("EOF")
                         break
                     try:
-                        # Meta frame
                         _ = json.loads(msg["text"])
                     except Exception:
                         pass
-                elif "bytes" in msg and msg["bytes"]:
+                elif msg.get("bytes"):
+                    bytes_received += len(msg["bytes"])
+                    if bytes_received > _WS_MAX_BYTES:
+                        await websocket.send_json({"error": "stream_bytes_exceeded", "max_bytes": _WS_MAX_BYTES})
+                        is_running = False
+                        await queue.put("EOF")
+                        break
                     await queue.put(msg["bytes"])
         except (WebSocketDisconnect, asyncio.CancelledError):
             is_running = False
@@ -432,9 +593,8 @@ async def analyze_stream(websocket: WebSocket):
 
     async def _processor():
         nonlocal chunk_index, is_running
-        import numpy as np
         import librosa
-        from preprocessing import SAMPLE_RATE, N_MFCC
+        import numpy as np
 
         try:
             while is_running:
@@ -449,15 +609,15 @@ async def analyze_stream(websocket: WebSocket):
                     queue.task_done()
                     continue
 
-                def _infer():
-                    mfcc = librosa.feature.mfcc(y=waveform, sr=SAMPLE_RATE, n_mfcc=N_MFCC)
-                    mel = librosa.feature.melspectrogram(y=waveform, sr=SAMPLE_RATE, n_mels=128)
-                    flatness = librosa.feature.spectral_flatness(y=waveform)
-                    start_sec = chunk_index * 2.0
+                def _infer(wf=waveform, idx=chunk_index):
+                    mfcc = librosa.feature.mfcc(y=wf, sr=SAMPLE_RATE, n_mfcc=N_MFCC)
+                    mel = librosa.feature.melspectrogram(y=wf, sr=SAMPLE_RATE, n_mels=128)
+                    flatness = librosa.feature.spectral_flatness(y=wf)
+                    start_sec = idx * 2.0
                     window = {
                         "start_sec": round(start_sec, 2),
-                        "end_sec": round(start_sec + (len(waveform) / SAMPLE_RATE), 2),
-                        "waveform": waveform,
+                        "end_sec": round(start_sec + (len(wf) / SAMPLE_RATE), 2),
+                        "waveform": wf,
                         "mfcc": mfcc,
                         "mel": mel,
                         "flatness": flatness,
@@ -472,8 +632,10 @@ async def analyze_stream(websocket: WebSocket):
                     "chunk": chunk_index,
                     "start_sec": res.start_sec,
                     "end_sec": res.end_sec,
+                    "mode": res.mode,
                     "verdict": res.verdict,
-                    "p_synthetic": res.p_synthetic,
+                    "p_synthetic": res.p_synthetic if res.mode == "live" else None,
+                    "heuristic_score": res.p_synthetic,
                     "artifact_type": res.artifact_type,
                     "p_wav2vec": res.p_branch_a,
                     "p_ecapa": res.p_branch_b,
@@ -504,6 +666,12 @@ async def analyze_stream(websocket: WebSocket):
 def get_device():
     """Return runtime inference acceleration diagnostics (CUDA GPU vs CPU fallback)."""
     return get_device_info()
+
+
+@app.get("/metrics", tags=["ops"])
+def metrics():
+    """Return service latency, queue depth, job-store footprint, and error rate."""
+    return _metrics.snapshot()
 
 
 @app.get("/health", tags=["ops"])

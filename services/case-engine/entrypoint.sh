@@ -1,7 +1,6 @@
 #!/bin/sh
 # Run Alembic migrations then start uvicorn.
-# Used as Docker entrypoint for case-engine.
 set -e
-cd /app
+cd /app/services/case-engine
 alembic -c alembic.ini upgrade head
-exec uvicorn main:app --host 0.0.0.0 --port 8000
+exec uvicorn services.case_engine.main:app --host 0.0.0.0 --port 8000

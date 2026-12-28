@@ -9,9 +9,15 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
+  const isDemo = process.env.NEXT_PUBLIC_DEMO === "1";
   return (
     <html lang="en">
       <body>
+        {isDemo && (
+          <div className="w-full bg-red-700 text-white text-center text-xs font-mono font-bold py-1.5 px-4 tracking-wider">
+            SIMULATED DATA — NOT EVIDENCE (NEXT_PUBLIC_DEMO=1)
+          </div>
+        )}
         <NavBar />
         {children}
       </body>

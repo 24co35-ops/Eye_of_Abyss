@@ -94,3 +94,4 @@ def get_case_logger(name: str = "eoa", level: int = logging.INFO) -> logging.Log
         logger.addHandler(handler)
     logger.propagate = False
     return logger
+

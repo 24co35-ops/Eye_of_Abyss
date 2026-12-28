@@ -24,6 +24,7 @@ from uuid import UUID
 import httpx
 from sqlalchemy import select
 
+from shared.abi import EVIDENCE_REGISTRY_ABI
 from eoa.core.logging import bind_case_id, get_case_logger
 from eoa.storage.backend import SQLStorageBackend
 from eoa.storage.models import EOAAnchorRecord, utc_now
@@ -31,31 +32,6 @@ from eoa.storage.models import EOAAnchorRecord, utc_now
 logger = get_case_logger("eoa.anchoring")
 
 PINATA_PIN_JSON_URL = "https://api.pinata.cloud/pinning/pinJSONToIPFS"
-
-EVIDENCE_REGISTRY_ABI = [
-    {
-        "inputs": [
-            {"internalType": "bytes32", "name": "evidenceHash", "type": "bytes32"},
-            {"internalType": "string", "name": "caseId", "type": "string"},
-            {"internalType": "string", "name": "moduleId", "type": "string"},
-            {"internalType": "string", "name": "ipfsCid", "type": "string"},
-        ],
-        "name": "anchor",
-        "outputs": [],
-        "stateMutability": "nonpayable",
-        "type": "function",
-    },
-    {
-        "inputs": [{"internalType": "bytes32", "name": "evidenceHash", "type": "bytes32"}],
-        "name": "verify",
-        "outputs": [
-            {"internalType": "bool", "name": "isAnchored", "type": "bool"},
-            {"internalType": "uint256", "name": "timestamp", "type": "uint256"},
-        ],
-        "stateMutability": "view",
-        "type": "function",
-    },
-]
 
 _NON_RETRYABLE_PATTERNS = (
     "already anchored",
@@ -269,11 +245,7 @@ class HardenedAnchorClient:
         ).hexdigest()
 
         if not jwt and not (api_key and secret_key):
-            logger.warning(
-                "Pinata credentials not configured; using deterministic local CID stub",
-                extra={"evidence_hash": ev_hash},
-            )
-            return f"QmStub{ev_hash.removeprefix('0x')[:40]}"
+            raise RuntimeError("IPFSUnavailable: Pinata credentials not configured")
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if jwt:

@@ -12,27 +12,29 @@ Tests cover:
 
 from __future__ import annotations
 
-import datetime as dt
-import json
 import os
-import sys
 import uuid
-import pytest
-import numpy as np
-from fastapi.testclient import TestClient
 
-# ── Path setup ────────────────────────────────────────────────────────────────
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-SVC = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-SHARED = os.path.abspath(os.path.join(ROOT, "shared"))
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
 
 os.environ["SHADOWTRACE_OFFLINE"] = "1"
 
-for p in (ROOT, SVC, SHARED):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
-from stylometry.features import (
+from services.shadowtrace.corpus import (
+    get_all_profiles,
+    load_synthetic_corpus,
+)
+from services.shadowtrace.main import app
+from services.shadowtrace.network.graph import (
+    add_actor_edge,
+    add_actor_node,
+    export_cytoscape_json,
+    export_graphml,
+    get_actor_neighbors,
+    reset_actor_graph,
+)
+from services.shadowtrace.stylometry.features import (
     FINGERPRINT_DIM,
     bert_embedding,
     cosine_similarity,
@@ -42,36 +44,27 @@ from stylometry.features import (
     ngram_features,
     syntactic_features,
 )
-from stylometry.vectorstore import (
+from services.shadowtrace.stylometry.vectorstore import (
     get_actor,
-    get_all_actors,
     knn_search,
     store_size,
     upsert_actor,
 )
-from temporal.analysis import (
+from services.shadowtrace.temporal.analysis import (
     build_activity_histogram,
     fft_periodicity,
     infer_timezone,
     temporal_profile,
 )
-from network.graph import (
-    add_actor_edge,
-    add_actor_node,
-    export_cytoscape_json,
-    export_graphml,
-    get_actor_neighbors,
-    reset_actor_graph,
-)
-from corpus import (
-    get_actor_profile,
-    get_all_profiles,
-    load_synthetic_corpus,
-)
-from services.shadowtrace.main import app
-
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
+
+@pytest.fixture(scope="module")
+def auth_headers():
+    from shared.auth import Role, create_access_token
+    tok = create_access_token(str(uuid.uuid4()), Role.INVESTIGATOR.value, "st_test@eob.local")
+    return {"Authorization": f"Bearer {tok}"}
+
 
 @pytest.fixture(scope="module")
 def client():
@@ -128,10 +121,27 @@ def test_ngram_features():
 
 
 def test_bert_embedding():
-    emb = bert_embedding(SAMPLE_INVESTMENT_TEXT)
-    assert len(emb) == 384
-    norm = np.linalg.norm(emb)
-    assert abs(norm - 1.0) < 1e-2
+    """Without loaded SentenceTransformer, bert_embedding returns deterministic zeros (no PYTHONHASHSEED pseudo-BERT)."""
+    emb1 = bert_embedding(SAMPLE_INVESTMENT_TEXT)
+    emb2 = bert_embedding(SAMPLE_INVESTMENT_TEXT)
+    assert len(emb1) == 384
+    assert np.array_equal(emb1, emb2)
+    assert np.all(emb1 == 0.0)
+
+
+def test_fingerprint_deterministic_across_pythonhashseed():
+    """extract_fingerprint must not depend on PYTHONHASHSEED."""
+    import subprocess
+    import sys
+
+    code = (
+        "import os; os.environ['SHADOWTRACE_OFFLINE']='1'; "
+        "from services.shadowtrace.stylometry.features import extract_fingerprint; "
+        "print(extract_fingerprint('Transfer USDT now to escrow').tobytes().hex())"
+    )
+    out1 = subprocess.check_output([sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": "1"}, text=True).strip()
+    out2 = subprocess.check_output([sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": "99999"}, text=True).strip()
+    assert out1 == out2
 
 
 def test_extract_fingerprint():
@@ -267,13 +277,13 @@ def test_endpoint_health(client: TestClient):
     assert data["fingerprint_dim"] == FINGERPRINT_DIM
 
 
-def test_endpoint_fingerprint(client: TestClient):
+def test_endpoint_fingerprint(client: TestClient, auth_headers):
     payload = {
         "text": SAMPLE_INVESTMENT_TEXT,
         "handle": "@test_investor",
         "platform": "telegram",
     }
-    resp = client.post("/fingerprint", json=payload)
+    resp = client.post("/fingerprint", json=payload, headers=auth_headers)
     assert resp.status_code == 200
     data = resp.json()
     assert "fingerprint_id" in data
@@ -283,33 +293,37 @@ def test_endpoint_fingerprint(client: TestClient):
     assert "syntactic_features" in data
 
 
-def test_endpoint_fingerprint_empty_text(client: TestClient):
-    resp = client.post("/fingerprint", json={"text": "   "})
+def test_endpoint_fingerprint_empty_text(client: TestClient, auth_headers):
+    resp = client.post("/fingerprint", json={"text": "   "}, headers=auth_headers)
     assert resp.status_code in (422, 400)
 
 
-def test_endpoint_attribute(client: TestClient):
+def test_endpoint_attribute(client: TestClient, auth_headers):
     payload = {
         "text": "Top grade stealth shipping worldwide! Vacuum sealed packaging.",
         "case_id": str(uuid.uuid4()),
         "officer_id": "OFFICER_007",
         "timestamps": ["2026-03-01T16:00:00Z", "2026-03-01T17:00:00Z"],
     }
-    resp = client.post("/attribute", json=payload)
+    resp = client.post("/attribute", json=payload, headers=auth_headers)
     assert resp.status_code == 200
     data = resp.json()
     assert data["status"] == "success"
-    assert "confidence" in data
+    assert data["confidence"] is None
+    assert data["confidence_tier"] == "unknown"
+    assert "similarity" in data
     assert "timezone_estimate" in data
     assert "evidence_object" in data
     ev = data["evidence_object"]
     assert ev["module_id"] == "shadowtrace"
+    assert ev["provenance"]["mode"] == "heuristic"
+    assert ev["confidence"] is None
     assert "hash_sha256" in ev
-    assert len(ev["hash_sha256"]) == 64
+    assert ev["hash_sha256"].startswith("0x")
+    assert len(ev["hash_sha256"]) == 66
 
 
-def test_endpoint_actor_crud(client: TestClient):
-    new_actor_id = str(uuid.uuid4())
+def test_endpoint_actor_crud(client: TestClient, auth_headers):
     create_payload = {
         "archetype": "ransomware_operator",
         "handles": ["@cryptolock_root"],
@@ -320,27 +334,27 @@ def test_endpoint_actor_crud(client: TestClient):
         "text_sample": "All files encrypted. Contact support via TOX within 48h.",
     }
     # Create actor
-    post_resp = client.post("/actors", json=create_payload)
+    post_resp = client.post("/actors", json=create_payload, headers=auth_headers)
     assert post_resp.status_code == 200
     actor_data = post_resp.json()
     created_id = actor_data["actor_id"]
     assert actor_data["archetype"] == "ransomware_operator"
 
     # Get actor
-    get_resp = client.get(f"/actors/{created_id}")
+    get_resp = client.get(f"/actors/{created_id}", headers=auth_headers)
     assert get_resp.status_code == 200
     fetched = get_resp.json()
     assert fetched["archetype"] == "ransomware_operator"
 
 
-def test_endpoint_get_actor_404(client: TestClient):
+def test_endpoint_get_actor_404(client: TestClient, auth_headers):
     fake_id = str(uuid.uuid4())
-    resp = client.get(f"/actors/{fake_id}")
+    resp = client.get(f"/actors/{fake_id}", headers=auth_headers)
     assert resp.status_code == 404
 
 
-def test_endpoint_graph_export_cytoscape(client: TestClient):
-    resp = client.get("/graph/export?format=cytoscape")
+def test_endpoint_graph_export_cytoscape(client: TestClient, auth_headers):
+    resp = client.get("/graph/export?format=cytoscape", headers=auth_headers)
     assert resp.status_code == 200
     data = resp.json()
     assert "nodes" in data
@@ -348,14 +362,14 @@ def test_endpoint_graph_export_cytoscape(client: TestClient):
     assert "elements" in data
 
 
-def test_endpoint_graph_export_graphml(client: TestClient):
-    resp = client.get("/graph/export?format=graphml")
+def test_endpoint_graph_export_graphml(client: TestClient, auth_headers):
+    resp = client.get("/graph/export?format=graphml", headers=auth_headers)
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("application/xml")
     assert "<graphml" in resp.text
 
 
-def test_endpoint_add_actor_sample(client: TestClient):
+def test_endpoint_add_actor_sample(client: TestClient, auth_headers):
     # Create actor first
     create_payload = {
         "archetype": "darknet_vendor",
@@ -363,14 +377,15 @@ def test_endpoint_add_actor_sample(client: TestClient):
         "platforms": ["dread"],
         "timezone": "UTC+1",
     }
-    post_resp = client.post("/actors", json=create_payload)
+    post_resp = client.post("/actors", json=create_payload, headers=auth_headers)
     assert post_resp.status_code == 200
     actor_id = post_resp.json()["actor_id"]
 
     # Add new text sample
     sample_resp = client.post(
         f"/actors/{actor_id}/samples",
-        json={"text": "New stealth drop ready, PGP key signed in dread escrow thread."}
+        json={"text": "New stealth drop ready, PGP key signed in dread escrow thread."},
+        headers=auth_headers,
     )
     assert sample_resp.status_code == 200
     data = sample_resp.json()
@@ -378,8 +393,8 @@ def test_endpoint_add_actor_sample(client: TestClient):
     assert data["actor_id"] == actor_id
 
 
-def test_endpoint_cross_signals(client: TestClient):
-    resp = client.get("/cross-signals/EOA-2026-0035")
+def test_endpoint_cross_signals(client: TestClient, auth_headers):
+    resp = client.get("/cross-signals/EOA-2026-0035", headers=auth_headers)
     assert resp.status_code == 200
     data = resp.json()
     assert data["case_id"] == "EOA-2026-0035"

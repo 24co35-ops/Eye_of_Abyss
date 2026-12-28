@@ -69,8 +69,9 @@ async def test_voiceguard_in_process_analysis():
     evidence = await vg.analyze(inp)
     assert isinstance(evidence, EvidenceObject)
     assert evidence.module_id == "voiceguard"
-    assert evidence.confidence >= 0.0
-    assert evidence.confidence_tier in ("high", "medium", "low")
+    assert evidence.provenance.mode == "heuristic"
+    assert evidence.confidence is None
+    assert evidence.confidence_tier == "unknown"
     assert evidence.hash_sha256.startswith("0x")
     assert len(evidence.hash_sha256) == 66
     assert len(evidence.artifacts) >= 1
@@ -99,7 +100,9 @@ async def test_shadowtrace_in_process_analysis():
     evidence = await st.analyze(inp)
     assert isinstance(evidence, EvidenceObject)
     assert evidence.module_id == "shadowtrace"
-    assert evidence.verdict_code in ("ATTRIBUTED", "UNATTRIBUTED")
+    assert evidence.provenance.mode == "heuristic"
+    assert evidence.confidence is None
+    assert evidence.verdict_code in ("HEURISTIC_NEAREST_CLUSTER", "UNATTRIBUTED")
     assert evidence.hash_sha256.startswith("0x")
     assert len(evidence.hash_sha256) == 66
     assert "stylometric_summary" in evidence.payload
@@ -141,3 +144,4 @@ async def test_chaineye_missing_input():
     with pytest.raises(AnalysisError) as exc_info:
         await ce.analyze(ModuleInput())
     assert "Missing required input" in str(exc_info.value)
+

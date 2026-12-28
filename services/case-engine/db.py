@@ -7,17 +7,26 @@ Alembic manages schema migrations (see alembic/ directory).
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import uuid4
 
-from sqlalchemy import JSON, Boolean, Column, DateTime, Float, ForeignKey, String, Text, Uuid, event
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    event,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
-try:
-    from shared.runtime_config import is_production, validate_secret
-except ImportError:
-    from runtime_config import is_production, validate_secret
+from shared.runtime_config import is_production, validate_secret
 
 
 def _get_database_url() -> str:
@@ -72,7 +81,7 @@ SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class Base(DeclarativeBase):
@@ -90,8 +99,8 @@ class User(Base):
     role            = Column(String(20),  nullable=False, default="VIEWER")
     wallet_address  = Column(String(42),  unique=True, nullable=True)
     is_active       = Column(Boolean, default=True, nullable=False)
-    created_at      = Column(DateTime, default=_utc_now, nullable=False)
-    updated_at      = Column(DateTime, default=_utc_now, onupdate=_utc_now)
+    created_at      = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
+    updated_at      = Column(DateTime(timezone=True), default=_utc_now, onupdate=_utc_now)
 
 
 # ── Cases ─────────────────────────────────────────────────────────────────────
@@ -101,9 +110,9 @@ class Case(Base):
 
     case_id          = Column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     status           = Column(String(40), nullable=False, default="CREATED")
-    created_at       = Column(DateTime, default=_utc_now, nullable=False)
-    updated_at       = Column(DateTime, default=_utc_now, onupdate=_utc_now, nullable=False)
-    created_by       = Column(String(120), nullable=False)
+    created_at       = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
+    updated_at       = Column(DateTime(timezone=True), default=_utc_now, onupdate=_utc_now, nullable=False)
+    created_by       = Column(String(120), nullable=False, index=True)
     complainant_type = Column(String(120), default="")
     reported_loss    = Column(String(80), nullable=True)
     modules_assigned = Column(JSON, default=list)
@@ -116,23 +125,28 @@ class Case(Base):
 
 class Evidence(Base):
     __tablename__ = "evidence"
+    __table_args__ = (
+        UniqueConstraint("case_id", "hash_sha256", name="uq_evidence_case_hash"),
+    )
 
-    evidence_id     = Column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
-    case_id         = Column(Uuid(as_uuid=True), ForeignKey("cases.case_id"), nullable=False, index=True)
-    module_id       = Column(String(20), nullable=False)
-    created_at      = Column(DateTime, default=_utc_now, nullable=False)
-    submitted_at    = Column(DateTime, default=_utc_now, nullable=False)
-    submitted_by    = Column(String(120), nullable=False)
-    created_by      = Column(String(120), nullable=False)
-    verdict         = Column(Text, nullable=False)
-    verdict_code    = Column(String(60), nullable=False)
-    confidence      = Column(Float, nullable=False)
-    confidence_tier = Column(String(10), nullable=False)
-    payload         = Column(JSON, default=dict)
-    artifacts       = Column(JSON, default=list)
-    hash_sha256     = Column(String(64), nullable=False, unique=True)
-    chain_anchor    = Column(String(90), nullable=True)
-    ipfs_cid        = Column(String(80), nullable=True)
+    evidence_id            = Column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    case_id                = Column(Uuid(as_uuid=True), ForeignKey("cases.case_id"), nullable=False, index=True)
+    module_id              = Column(String(20), nullable=False, index=True)
+    created_at             = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
+    submitted_at           = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
+    submitted_by           = Column(String(120), nullable=False)
+    created_by             = Column(String(120), nullable=False)
+    verdict                = Column(Text, nullable=False)
+    verdict_code           = Column(String(60), nullable=False)
+    confidence             = Column(Float, nullable=True)
+    confidence_tier        = Column(String(10), nullable=False)
+    payload                = Column(JSON, default=dict)
+    provenance             = Column(JSON, nullable=False, default=dict)
+    canonicalization_version = Column(String(32), nullable=False, default="evidence-v1")
+    artifacts              = Column(JSON, default=list)
+    hash_sha256            = Column(String(66), nullable=False, index=True)
+    chain_anchor           = Column(String(90), nullable=True)
+    ipfs_cid               = Column(String(80), nullable=True)
 
 
 # ── Actor Profiles ────────────────────────────────────────────────────────────
@@ -150,7 +164,7 @@ class ActorProfile(Base):
     linguistic_features  = Column(JSON, default=dict)
     transaction_features = Column(JSON, default=dict)
     data_source          = Column(String(20), default="synthetic")
-    created_at           = Column(DateTime, default=_utc_now, nullable=False)
+    created_at           = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
 
 
 # ── Audit Log ─────────────────────────────────────────────────────────────────
@@ -163,7 +177,7 @@ class AuditLog(Base):
     actor      = Column(String(255), nullable=False)   # email or user_id
     action     = Column(String(120), nullable=False)
     detail     = Column(JSON, default=dict)
-    timestamp  = Column(DateTime, default=_utc_now, nullable=False)
+    timestamp  = Column(DateTime(timezone=True), default=_utc_now, nullable=False, index=True)
 
 
 # ── DB helpers ────────────────────────────────────────────────────────────────

@@ -242,10 +242,10 @@ export default function SettingsPage() {
                         </span>
                       </div>
                       <p className="text-xs text-text-secondary font-mono">
-                        DistilWav2Vec2 + ECAPA-TDNN Ensemble
+                        Acoustic Spectral Heuristic (or Verified Spoof / ECAPA Checkpoints)
                       </p>
                       <div className="text-[10px] font-mono text-text-muted border-t border-mist/40 pt-2">
-                        Device: CPU (PyTorch Float32 Resampling)
+                        Mode: Heuristic unless VOICEGUARD_SPOOF_MODEL / ECAPA weights set
                       </div>
                     </div>
 
@@ -257,10 +257,10 @@ export default function SettingsPage() {
                         </span>
                       </div>
                       <p className="text-xs text-text-secondary font-mono">
-                        pgvector 768-dim BERT Embeddings
+                        653-dim Stylometry (Lexical + Syntactic + TF-IDF)
                       </p>
                       <div className="text-[10px] font-mono text-text-muted border-t border-mist/40 pt-2">
-                        Corpus: 847 Actor Profiles Indexed
+                        Mode: Heuristic cosine similarity (BERT enabled via env flag)
                       </div>
                     </div>
 
@@ -272,10 +272,10 @@ export default function SettingsPage() {
                         </span>
                       </div>
                       <p className="text-xs text-text-secondary font-mono">
-                        Multi-Hop Graph &amp; RandomForest Model
+                        VASP Registry Heuristic (or Loaded GraphSAGE / RF Checkpoints)
                       </p>
                       <div className="text-[10px] font-mono text-text-muted border-t border-mist/40 pt-2">
-                        Cache: 300s TTL / Concurrency 10
+                        Cache: Bounded 300s TTL
                       </div>
                     </div>
                   </div>

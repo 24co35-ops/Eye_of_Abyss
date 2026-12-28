@@ -111,3 +111,4 @@ def compute_signals(evidence_list: list[dict[str, Any]]) -> dict[str, Any]:
         "actor_graph_link": actor_graph_link,
         "convergence_confidence": convergence_confidence,
     }
+

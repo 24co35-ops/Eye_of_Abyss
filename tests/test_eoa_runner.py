@@ -36,6 +36,8 @@ class _FakeModule:
         return True
 
     async def analyze(self, input_data: ModuleInput) -> EvidenceObject:
+        from shared.provenance import Provenance
+
         await asyncio.sleep(self._delay_sec)
         if self._should_fail:
             raise RuntimeError(f"{self._module_id} exploded")
@@ -47,6 +49,12 @@ class _FakeModule:
             confidence=0.91,
             confidence_tier="high",
             payload={"active_hours": [14, 15, 16]},
+            provenance=Provenance(
+                mode="simulated",
+                provider=f"test.{self._module_id}",
+                model_id="fake-module",
+                model_hash="none",
+            ),
         )
 
 
@@ -188,3 +196,4 @@ def test_bind_case_id_context_manager():
         rec = test_logger.makeRecord("eoa.test.ctx", logging.INFO, __file__, 1, "hello", (), None)
         out = json.loads(formatter.format(rec))
         assert out["case_id"] == "case-abc-999"
+

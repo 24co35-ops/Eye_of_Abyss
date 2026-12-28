@@ -10,17 +10,19 @@ from __future__ import annotations
 
 import logging
 import os
-import uuid
 from dataclasses import dataclass, field
-from typing import Optional
 
 import numpy as np
 
-from stylometry.features import cosine_similarity, FINGERPRINT_DIM
+from services.shadowtrace.stylometry.features import FINGERPRINT_DIM, cosine_similarity
+from shared.bounded_store import BoundedTTLStore
 
 logger = logging.getLogger(__name__)
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
+_STORE_TTL = float(os.getenv("SHADOWTRACE_STORE_TTL", "86400"))
+_STORE_MAX_ACTORS = int(os.getenv("SHADOWTRACE_MAX_ACTORS", "5000"))
+_STORE_MAX_BYTES = int(os.getenv("SHADOWTRACE_STORE_MAX_BYTES", str(64 * 1024 * 1024)))
 
 # ── In-memory store ───────────────────────────────────────────────────────────
 
@@ -33,7 +35,11 @@ class ActorRecord:
     metadata: dict = field(default_factory=dict)
 
 
-_store: dict[str, ActorRecord] = {}  # actor_id → ActorRecord
+_store = BoundedTTLStore(
+    ttl_seconds=_STORE_TTL,
+    max_entries=_STORE_MAX_ACTORS,
+    max_bytes=_STORE_MAX_BYTES,
+)  # actor_id → ActorRecord
 
 
 def calibrate_confidence(similarity: float) -> float:
@@ -94,7 +100,7 @@ def get_all_actors() -> list[ActorRecord]:
     return list(_store.values())
 
 
-def get_actor(actor_id: str) -> Optional[ActorRecord]:
+def get_actor(actor_id: str) -> ActorRecord | None:
     return _store.get(actor_id)
 
 
@@ -107,8 +113,9 @@ def store_size() -> int:
 def _try_pgvector_upsert(actor_id: str, handle: str, platform: str, vector: np.ndarray, metadata: dict) -> bool:
     """Attempt to write to PostgreSQL pgvector. Returns True on success."""
     try:
-        import psycopg2
         import json
+
+        import psycopg2
         from pgvector.psycopg2 import register_vector
         conn = psycopg2.connect(DATABASE_URL)
         register_vector(conn)
@@ -141,8 +148,9 @@ def _try_pgvector_upsert(actor_id: str, handle: str, platform: str, vector: np.n
 def _try_pgvector_search(query: np.ndarray, k: int = 5) -> list[dict]:
     """Execute cosine distance query against PostgreSQL pgvector."""
     try:
-        import psycopg2
         import json
+
+        import psycopg2
         from pgvector.psycopg2 import register_vector
         conn = psycopg2.connect(DATABASE_URL)
         register_vector(conn)

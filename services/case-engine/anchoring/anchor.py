@@ -9,13 +9,16 @@ Implements the full Evidence Registry flow from design-doc.md §4:
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import os
-from datetime import datetime, timezone
-from typing import Any, Optional, Union
+from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
+
+import httpx
+
+from shared.abi import EVIDENCE_REGISTRY_ABI
+from shared.canonical import canonical_sha256_digest
 
 try:
     from web3 import Web3
@@ -38,167 +41,35 @@ except ImportError:
 
 logger = logging.getLogger("case_engine.anchoring")
 
-# Configuration from environment
-EVIDENCE_REGISTRY_ADDRESS = os.getenv("EVIDENCE_REGISTRY_ADDRESS", "")
-POLYGON_RPC_URL           = os.getenv("POLYGON_RPC_URL", "https://rpc-mumbai.maticvigil.com")
-PRIVATE_KEY               = os.getenv("PRIVATE_KEY", "")
-PINATA_API_KEY            = os.getenv("PINATA_API_KEY", "")
-PINATA_SECRET_KEY         = os.getenv("PINATA_SECRET_KEY", "")
-PINATA_JWT                = os.getenv("PINATA_JWT", "")
+
+class AnchorUnavailable(RuntimeError):
+    """Raised when RPC, signer key, or EvidenceRegistry contract is unavailable."""
+
+
+class IPFSUnavailable(RuntimeError):
+    """Raised when Pinata IPFS credentials or API are unavailable."""
+
 
 PINATA_PIN_JSON_URL = "https://api.pinata.cloud/pinning/pinJSONToIPFS"
 
-# ABI for EvidenceRegistry.sol
-EVIDENCE_REGISTRY_ABI = [
-    {
-        "inputs": [
-            {"internalType": "bytes32", "name": "evidenceHash", "type": "bytes32"},
-            {"internalType": "string", "name": "caseId", "type": "string"},
-            {"internalType": "string", "name": "moduleId", "type": "string"},
-            {"internalType": "string", "name": "ipfsCid", "type": "string"},
-        ],
-        "name": "anchor",
-        "outputs": [],
-        "stateMutability": "nonpayable",
-        "type": "function",
-    },
-    {
-        "inputs": [
-            {"internalType": "bytes32", "name": "evidenceHash", "type": "bytes32"}
-        ],
-        "name": "verify",
-        "outputs": [
-            {"internalType": "bool", "name": "isAnchored", "type": "bool"},
-            {"internalType": "uint256", "name": "timestamp", "type": "uint256"},
-        ],
-        "stateMutability": "view",
-        "type": "function",
-    },
-    {
-        "inputs": [
-            {"internalType": "bytes32", "name": "", "type": "bytes32"}
-        ],
-        "name": "records",
-        "outputs": [
-            {"internalType": "bytes32", "name": "evidenceHash", "type": "bytes32"},
-            {"internalType": "uint256", "name": "timestamp", "type": "uint256"},
-            {"internalType": "address", "name": "submittedBy", "type": "address"},
-            {"internalType": "string", "name": "caseId", "type": "string"},
-            {"internalType": "string", "name": "moduleId", "type": "string"},
-            {"internalType": "string", "name": "ipfsCid", "type": "string"},
-        ],
-        "stateMutability": "view",
-        "type": "function",
-    },
-    {
-        "inputs": [
-            {"internalType": "string", "name": "", "type": "string"},
-            {"internalType": "uint256", "name": "", "type": "uint256"}
-        ],
-        "name": "caseEvidence",
-        "outputs": [
-            {"internalType": "bytes32", "name": "", "type": "bytes32"}
-        ],
-        "stateMutability": "view",
-        "type": "function",
-    },
-    {
-        "anonymous": False,
-        "inputs": [
-            {"indexed": True, "internalType": "bytes32", "name": "evidenceHash", "type": "bytes32"},
-            {"indexed": False, "internalType": "string", "name": "caseId", "type": "string"},
-            {"indexed": False, "internalType": "string", "name": "moduleId", "type": "string"},
-            {"indexed": True, "internalType": "address", "name": "submittedBy", "type": "address"},
-            {"indexed": False, "internalType": "uint256", "name": "timestamp", "type": "uint256"},
-        ],
-        "name": "EvidenceAnchored",
-        "type": "event",
-    },
-    {
-        "inputs": [],
-        "name": "owner",
-        "outputs": [{"internalType": "address", "name": "", "type": "address"}],
-        "stateMutability": "view",
-        "type": "function",
-    },
-    {
-        "inputs": [],
-        "name": "paused",
-        "outputs": [{"internalType": "bool", "name": "", "type": "bool"}],
-        "stateMutability": "view",
-        "type": "function",
-    },
-    {
-        "inputs": [{"internalType": "address", "name": "relayer", "type": "address"}, {"internalType": "bool", "name": "authorized", "type": "bool"}],
-        "name": "setRelayer",
-        "outputs": [],
-        "stateMutability": "nonpayable",
-        "type": "function",
-    },
-    {
-        "inputs": [],
-        "name": "pause",
-        "outputs": [],
-        "stateMutability": "nonpayable",
-        "type": "function",
-    },
-    {
-        "inputs": [],
-        "name": "unpause",
-        "outputs": [],
-        "stateMutability": "nonpayable",
-        "type": "function",
-    },
-]
-
-
-def serialize_canonical_json(data: Any) -> bytes:
-    """Serializes data to canonical JSON (sorted keys, compact separators, UUID/datetime converted)."""
-    def _default(o: Any) -> Any:
-        if isinstance(o, (UUID, datetime)):
-            return str(o)
-        if hasattr(o, "model_dump"):
-            return o.model_dump(mode="json")
-        if hasattr(o, "dict"):
-            return o.dict()
-        raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
-
-    if hasattr(data, "model_dump"):
-        data_dict = data.model_dump(mode="json")
-    elif hasattr(data, "dict"):
-        data_dict = data.dict()
-    else:
-        data_dict = data
-
-    return json.dumps(data_dict, sort_keys=True, separators=(",", ":"), default=_default).encode("utf-8")
-
 
 def compute_evidence_hash(data: Any) -> tuple[str, bytes]:
-    """
-    Computes deterministic SHA-256 hash of the evidence object.
-    Returns tuple: (hex_str_with_0x_prefix, 32_raw_bytes).
-    """
-    raw = serialize_canonical_json(data)
-    digest = hashlib.sha256(raw).digest()
-    hex_str = "0x" + digest.hex()
-    return hex_str, digest
+    """Compute deterministic canonical SHA-256 hash of an evidence object."""
+    return canonical_sha256_digest(data)
 
 
 async def pin_to_pinata(
     evidence_dict: dict,
-    name: Optional[str] = None,
-    jwt_token: Optional[str] = None,
-    api_key: Optional[str] = None,
-    secret_key: Optional[str] = None,
-    http_client: Optional[httpx.AsyncClient] = None,
+    name: str | None = None,
+    jwt_token: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
 ) -> str:
-    """
-    Pins canonical evidence JSON to IPFS using Pinata REST API.
-    Returns the IPFS CID (IpfsHash).
-    """
-    jwt = jwt_token or PINATA_JWT
-    key = api_key or PINATA_API_KEY
-    sec = secret_key or PINATA_SECRET_KEY
+    """Pin canonical evidence JSON to IPFS via Pinata REST API and return CID."""
+    jwt = jwt_token or os.getenv("PINATA_JWT", "").strip()
+    key = api_key or os.getenv("PINATA_API_KEY", "").strip()
+    sec = secret_key or os.getenv("PINATA_SECRET_KEY", "").strip()
 
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if jwt:
@@ -207,10 +78,7 @@ async def pin_to_pinata(
         headers["pinata_api_key"] = key
         headers["pinata_secret_api_key"] = sec
     else:
-        # Fallback for offline dev / testing when credentials are not configured
-        logger.warning("Pinata credentials not set — generating deterministic mock CID.")
-        ev_hash, _ = compute_evidence_hash(evidence_dict)
-        return f"QmStub{ev_hash[2:42]}"
+        raise IPFSUnavailable("Pinata credentials not configured (set PINATA_JWT or PINATA_API_KEY/PINATA_SECRET_KEY)")
 
     ev_id = str(evidence_dict.get("evidence_id", "unknown"))
     case_id = str(evidence_dict.get("case_id", ""))
@@ -232,15 +100,18 @@ async def pin_to_pinata(
 
     client = http_client or httpx.AsyncClient(timeout=30.0)
     try:
-        response = await client.post(PINATA_PIN_JSON_URL, json=payload, headers=headers)
+        try:
+            response = await client.post(PINATA_PIN_JSON_URL, json=payload, headers=headers)
+        except httpx.HTTPError as exc:
+            raise IPFSUnavailable(f"Pinata request failed: {exc}") from exc
         if response.status_code not in (200, 201):
-            raise RuntimeError(
+            raise IPFSUnavailable(
                 f"Pinata IPFS pinning failed with HTTP {response.status_code}: {response.text}"
             )
         data = response.json()
         cid = data.get("IpfsHash")
         if not cid:
-            raise ValueError(f"Pinata response missing 'IpfsHash': {data}")
+            raise IPFSUnavailable(f"Pinata response missing 'IpfsHash': {data}")
         return cid
     finally:
         if http_client is None:
@@ -252,26 +123,24 @@ def anchor_evidence_onchain(
     case_id: str,
     module_id: str,
     ipfs_cid: str,
-    rpc_url: Optional[str] = None,
-    private_key: Optional[str] = None,
-    contract_address: Optional[str] = None,
-    w3_instance: Optional[Web3] = None,
+    rpc_url: str | None = None,
+    private_key: str | None = None,
+    contract_address: str | None = None,
+    w3_instance: Web3 | None = None,
 ) -> str:
-    """
-    Submits evidence hash, case_id, module_id, and ipfs_cid to Polygon EvidenceRegistry smart contract.
-    Returns transaction hash hex string (0x...).
-    """
-    rpc = rpc_url or POLYGON_RPC_URL
-    pk = private_key or PRIVATE_KEY
-    addr = contract_address or EVIDENCE_REGISTRY_ADDRESS
+    """Submit evidence hash, case_id, module_id, and ipfs_cid to EvidenceRegistry."""
+    rpc = rpc_url if rpc_url is not None else os.getenv("POLYGON_RPC_URL", "").strip()
+    pk = private_key if private_key is not None else os.getenv("PRIVATE_KEY", "").strip()
+    addr = contract_address if contract_address is not None else os.getenv("EVIDENCE_REGISTRY_ADDRESS", "").strip()
 
-    if not pk or not addr:
-        logger.warning("Blockchain credentials/address not configured — returning mock tx hash.")
-        return f"0xmock{evidence_hash_hex[2:34]}{int(datetime.now(timezone.utc).timestamp()):x}"
+    if not pk or not addr or (not rpc and w3_instance is None):
+        raise AnchorUnavailable(
+            "Blockchain anchoring requires POLYGON_RPC_URL, PRIVATE_KEY, and EVIDENCE_REGISTRY_ADDRESS"
+        )
 
     w3 = w3_instance or Web3(Web3.HTTPProvider(rpc))
     if not w3.is_connected():
-        raise ConnectionError(f"Could not connect to Polygon RPC endpoint: {rpc}")
+        raise AnchorUnavailable(f"Could not connect to Polygon RPC endpoint: {rpc}")
 
     account = w3.eth.account.from_key(pk)
     checksum_contract_addr = Web3.to_checksum_address(addr)
@@ -310,7 +179,7 @@ def anchor_evidence_onchain(
     })
 
     signed_tx = w3.eth.account.sign_transaction(tx_data, private_key=pk)
-    raw_tx = getattr(signed_tx, "raw_transaction", None) or getattr(signed_tx, "rawTransaction")
+    raw_tx = getattr(signed_tx, "raw_transaction", None) or signed_tx.rawTransaction
     tx_hash_bytes = w3.eth.send_raw_transaction(raw_tx)
     receipt = w3.eth.wait_for_transaction_receipt(tx_hash_bytes, timeout=120)
 
@@ -333,23 +202,26 @@ def anchor_evidence_onchain(
 
 def verify_evidence_onchain(
     evidence_hash_hex: str,
-    rpc_url: Optional[str] = None,
-    contract_address: Optional[str] = None,
-    w3_instance: Optional[Web3] = None,
+    rpc_url: str | None = None,
+    contract_address: str | None = None,
+    w3_instance: Web3 | None = None,
 ) -> dict[str, Any]:
-    """
-    Verifies if evidence hash is anchored in the EvidenceRegistry contract.
-    Returns dict: {"is_anchored": bool, "timestamp": int, "datetime": Optional[str]}
-    """
-    rpc = rpc_url or POLYGON_RPC_URL
-    addr = contract_address or EVIDENCE_REGISTRY_ADDRESS
+    """Verify if evidence hash is anchored in the EvidenceRegistry contract."""
+    rpc = rpc_url if rpc_url is not None else os.getenv("POLYGON_RPC_URL", "").strip()
+    addr = contract_address if contract_address is not None else os.getenv("EVIDENCE_REGISTRY_ADDRESS", "").strip()
 
-    if not addr:
-        return {"is_anchored": False, "timestamp": 0, "datetime": None, "note": "Contract address not configured"}
+    if not addr or (not rpc and w3_instance is None):
+        return {
+            "is_anchored": False,
+            "verified": False,
+            "timestamp": 0,
+            "datetime": None,
+            "note": "Contract address or RPC URL not configured",
+        }
 
     w3 = w3_instance or Web3(Web3.HTTPProvider(rpc))
     if not w3.is_connected():
-        raise ConnectionError(f"Could not connect to Polygon RPC endpoint: {rpc}")
+        raise AnchorUnavailable(f"Could not connect to Polygon RPC endpoint: {rpc}")
 
     checksum_contract_addr = Web3.to_checksum_address(addr)
     contract = w3.eth.contract(address=checksum_contract_addr, abi=EVIDENCE_REGISTRY_ABI)
@@ -358,10 +230,12 @@ def verify_evidence_onchain(
     bytes32_hash = bytes.fromhex(clean_hex)
 
     is_anchored, ts = contract.functions.verify(bytes32_hash).call()
-    dt = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat() if ts > 0 else None
+    verified = bool(is_anchored and ts > 0)
+    dt = datetime.fromtimestamp(ts, tz=UTC).isoformat() if ts > 0 else None
 
     return {
-        "is_anchored": is_anchored,
+        "is_anchored": bool(is_anchored),
+        "verified": verified,
         "timestamp": ts,
         "datetime": dt,
         "evidence_hash": evidence_hash_hex,
@@ -370,13 +244,13 @@ def verify_evidence_onchain(
 
 async def anchor_evidence(
     evidence_data: Any,
-    db_session: Optional[Any] = None,
-    rpc_url: Optional[str] = None,
-    private_key: Optional[str] = None,
-    contract_address: Optional[str] = None,
-    jwt_token: Optional[str] = None,
-    http_client: Optional[httpx.AsyncClient] = None,
-    w3_instance: Optional[Web3] = None,
+    db_session: Any | None = None,
+    rpc_url: str | None = None,
+    private_key: str | None = None,
+    contract_address: str | None = None,
+    jwt_token: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    w3_instance: Web3 | None = None,
 ) -> dict[str, Any]:
     """
     Executes the complete end-to-end evidence anchoring flow:
@@ -426,11 +300,9 @@ async def anchor_evidence(
     # 5. Update DB if session provided
     if db_session is not None:
         try:
-            try:
-                from db import Evidence
-            except ImportError:
-                from services.case_engine.db import Evidence
             from sqlalchemy import select
+
+            from services.case_engine.db import Evidence
 
             uid = UUID(evidence_id) if isinstance(evidence_id, str) else evidence_id
             stmt = select(Evidence).where(Evidence.evidence_id == uid)

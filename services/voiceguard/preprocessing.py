@@ -8,10 +8,11 @@ Design-doc §2.1:
 from __future__ import annotations
 
 import io
-from typing import Generator
+from collections.abc import Generator
 
 import librosa
 import numpy as np
+
 try:
     import noisereduce as nr
 except Exception:

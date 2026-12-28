@@ -5,8 +5,9 @@ Tests SHA-256 hash calculation, mock Pinata IPFS pinning, and mock Polygon Web3 
 
 import hashlib
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
+
 import httpx
 import pytest
 
@@ -31,28 +32,19 @@ except ImportError:
             return f"HexBytes('{self.to_0x_hex()}')"
 
 import os
-import sys
-from pathlib import Path
 
-# Add project root and case-engine dir to path
-_ROOT = Path(__file__).resolve().parents[3]
-_CASE_ENGINE = Path(__file__).resolve().parents[1]
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
-if str(_CASE_ENGINE) not in sys.path:
-    sys.path.insert(0, str(_CASE_ENGINE))
-
-from shared.schemas import Artifact, EvidenceObject
-from anchoring.anchor import (
-    EVIDENCE_REGISTRY_ABI,
+from services.case_engine.anchoring.anchor import (
+    AnchorUnavailable,
+    IPFSUnavailable,
     anchor_evidence,
     anchor_evidence_onchain,
     compute_evidence_hash,
     pin_to_pinata,
-    serialize_canonical_json,
     verify_evidence_onchain,
 )
-
+from shared.canonical import serialize_canonical_json
+from shared.provenance import Provenance
+from shared.schemas import Artifact, EvidenceObject
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -75,6 +67,12 @@ def sample_evidence():
         ],
         submitted_by="OFFICER_042",
         created_by="OFFICER_042",
+        provenance=Provenance(
+            mode="heuristic",
+            provider="voiceguard.ensemble",
+            model_id="ensemble",
+            model_hash="none",
+        ),
     )
 
 
@@ -179,7 +177,7 @@ async def test_pin_to_pinata_error_handling():
 
     transport = httpx.MockTransport(mock_handler)
     async with httpx.AsyncClient(transport=transport) as client:
-        with pytest.raises(RuntimeError) as exc_info:
+        with pytest.raises(IPFSUnavailable) as exc_info:
             await pin_to_pinata(
                 test_dict,
                 jwt_token="invalid_token",
@@ -363,25 +361,25 @@ async def test_full_anchor_evidence_flow(sample_evidence):
 
 
 @pytest.mark.asyncio
-async def test_pin_to_pinata_fallback_no_creds():
-    """Verifies that missing credentials produce a deterministic mock CID without throwing unhandled exceptions."""
+async def test_pin_to_pinata_fails_closed_no_creds():
+    """Verifies that missing credentials raise IPFSUnavailable instead of emitting a stub CID."""
     with patch.dict(os.environ, {"PINATA_JWT": "", "PINATA_API_KEY": "", "PINATA_SECRET_KEY": ""}):
-        cid = await pin_to_pinata({"case_id": "c1", "data": "val"})
-        assert cid.startswith("QmStub")
+        with pytest.raises(IPFSUnavailable):
+            await pin_to_pinata({"case_id": "c1", "data": "val"})
 
 
-def test_anchor_onchain_fallback_no_creds():
-    """Verifies fallback mock transaction hash when blockchain credentials are not configured."""
-    with patch.dict(os.environ, {"PRIVATE_KEY": "", "EVIDENCE_REGISTRY_ADDRESS": ""}):
-        tx = anchor_evidence_onchain(
-            evidence_hash_hex="0x" + "ff" * 32,
-            case_id="case-no-creds",
-            module_id="voiceguard",
-            ipfs_cid="QmStub123",
-            private_key="",
-            contract_address="",
-        )
-        assert tx.startswith("0xmock")
+def test_anchor_onchain_fails_closed_no_creds():
+    """Verifies AnchorUnavailable is raised when blockchain credentials are not configured."""
+    with patch.dict(os.environ, {"PRIVATE_KEY": "", "EVIDENCE_REGISTRY_ADDRESS": "", "POLYGON_RPC_URL": ""}):
+        with pytest.raises(AnchorUnavailable):
+            anchor_evidence_onchain(
+                evidence_hash_hex="0x" + "ff" * 32,
+                case_id="case-no-creds",
+                module_id="voiceguard",
+                ipfs_cid="bafyrealcid123",
+                private_key="",
+                contract_address="",
+            )
 
 
 def test_verify_onchain_no_address():

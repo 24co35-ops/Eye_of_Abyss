@@ -2,6 +2,8 @@
 
 from .features import (
     FINGERPRINT_DIM,
+    TOTAL_DIM,
+    active_vector_spec,
     bert_embedding,
     cosine_similarity,
     extract_fingerprint,
@@ -21,7 +23,9 @@ from .vectorstore import (
 
 __all__ = [
     "FINGERPRINT_DIM",
+    "TOTAL_DIM",
     "ActorRecord",
+    "active_vector_spec",
     "bert_embedding",
     "cosine_similarity",
     "extract_fingerprint",

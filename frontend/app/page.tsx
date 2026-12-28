@@ -109,6 +109,7 @@ export default function CommandCenter() {
     e.preventDefault();
     try {
       setCreatingCase(true);
+      setError(null);
       await api.cases.create({
         complainant_type: complainantType,
         reported_loss: reportedLoss,
@@ -118,21 +119,7 @@ export default function CommandCenter() {
       setShowNewCaseModal(false);
       await loadData();
     } catch (err: any) {
-      // Create local fallback item
-      const newId = `EOA-2026-${Math.floor(1000 + Math.random() * 9000)}`;
-      const newRec: CaseRecord = {
-        caseId: newId,
-        complainant: complainantType,
-        modules: assignedModules.map((m) => (m === "voiceguard" ? "VG" : m === "shadowtrace" ? "ST" : "CE")),
-        status: "CREATED",
-        threatTier: threatTier,
-        lastUpdated: "Just now",
-        reportedLoss: reportedLoss,
-        convergenceScore: 0.8,
-      };
-      setCases([newRec, ...cases]);
-      setSelectedCase(newRec);
-      setShowNewCaseModal(false);
+      setError(err?.message || "Failed to create case");
     } finally {
       setCreatingCase(false);
     }
@@ -194,14 +181,14 @@ export default function CommandCenter() {
                 <div className="flex items-center justify-between text-text-secondary text-xs">
                   <span className="font-medium text-text-secondary">VoiceGuard Alerts</span>
                   <span className="text-threat text-[11px] font-mono font-medium flex items-center gap-1">
-                    <AlertTriangle className="w-3 h-3" /> ECAPA &gt; 90%
+                    <AlertTriangle className="w-3 h-3" /> Heuristic Screen
                   </span>
                 </div>
                 <div className="text-[36px] font-mono font-semibold text-threat mt-1 leading-none">
                   {voiceAlertsCount}
                 </div>
                 <div className="text-[10px] text-text-muted mt-2 font-mono">
-                  SYNTHETIC DEEPFAKE VERIFIED
+                  SYNTHETIC AUDIO SCREENING FLAGS
                 </div>
               </div>
 

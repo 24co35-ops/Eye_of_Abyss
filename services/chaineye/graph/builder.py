@@ -5,8 +5,10 @@ Constructs directed transaction graph with centrality metrics, clustering labels
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import Any
+
 import networkx as nx
-from typing import Any, Sequence
 
 from services.chaineye.attribution.vasp_registry import get_vasp_attribution
 from services.chaineye.graph.clustering import WalletCluster, cluster_wallet_network

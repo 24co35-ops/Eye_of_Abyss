@@ -8,7 +8,7 @@ on:
 
 jobs:
   security-audit:
-    name: Security Scan & Dependency Audit
+    name: Secret Scan & Dependency Audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +19,6 @@ jobs:
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        continue-on-error: true
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -27,19 +26,39 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Audit Python Dependencies
+      - name: Install Project & Python Security Audit
         run: |
           python -m pip install --upgrade pip
-          pip install pip-audit
-          pip-audit || true
+          pip install -e . pip-audit
+          pip-audit
 
-      - name: Audit Node.js Dependencies
+      - name: Audit Node.js Frontend Dependencies
         working-directory: frontend
         run: |
-          npm audit --audit-level=high || true
+          npm ci
+          npm audit --audit-level=high
+
+  lint-and-typecheck:
+    name: Ruff Lint & Mypy Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Run Ruff & Mypy
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . ruff mypy
+          ruff check --select E4,E7,F,B023,PLW0602 eob shared services/case-engine services/voiceguard services/shadowtrace services/chaineye
+          mypy eob/core shared/canonical.py shared/provenance.py shared/bounded_store.py shared/observability.py shared/case_transfer.py shared/abi.py --ignore-missing-imports
 
   test-python:
-    name: Backend Unit Tests & Data Pipeline
+    name: Backend, Invariant & CLI Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -53,29 +72,45 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "numpy<2.3,>=2.0"
-          pip install pytest pytest-asyncio httpx pydantic pandas networkx faker python-jose passlib bcrypt pyjwt sqlalchemy aiosqlite celery
-          pip install -r services/case-engine/requirements.txt || true
-          pip install -r services/voiceguard/requirements.txt || true
-          pip install -r services/shadowtrace/requirements.txt || true
-          pip install -r services/chaineye/requirements.txt || true
-          pip install -r data-pipeline/requirements.txt || true
+          pip install -e .
+          pip install -r services/case-engine/requirements.txt
+          pip install -r services/voiceguard/requirements.txt
+          pip install -r services/shadowtrace/requirements.txt
+          pip install -r services/chaineye/requirements.txt
+          pip install -r data-pipeline/requirements.txt
+          pip install pytest pytest-asyncio pytest-cov faker httpx
 
-      - name: Run Pytest Suite
+      - name: Run Invariant Suite
         run: |
-          pytest -v
+          pytest tests/invariants -q
 
-      - name: Run Data Pipeline Generator
+      - name: Run Full Test Suite with Coverage Floor
         run: |
-          python data-pipeline/main.py generate --count 50 --output-dir ./output
+          pytest --cov=eob --cov=shared --cov-report=term-missing --cov-fail-under=65 -q
 
-      - name: Run Demo Verification Pipeline
+      - name: Smoke Check eob CLI
         run: |
-          python scripts/demo_pipeline.py
+          eob doctor --json
+          python -m data_pipeline.main generate --count 10 --output-dir ./output
 
-      - name: Run Polygon Anchoring Test
+  test-contracts:
+    name: Smart Contract Compile & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: "npm"
+          cache-dependency-path: contracts/package-lock.json
+
+      - name: Compile & Test EvidenceRegistry
+        working-directory: contracts
         run: |
-          python scripts/anchor_test.py
+          npm ci
+          npx hardhat test
 
   build-frontend:
     name: Next.js Frontend Build
@@ -90,14 +125,27 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Install Frontend Dependencies
+      - name: Install, Typecheck & Build
         working-directory: frontend
-        run: npm ci
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
 
-      - name: Typecheck Frontend
-        working-directory: frontend
-        run: npx tsc --noEmit
+  docker-build:
+    name: Verify Container Image Builds
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service:
+          - { name: case-engine, context: ".", dockerfile: services/case-engine/Dockerfile }
+          - { name: voiceguard, context: ".", dockerfile: services/voiceguard/Dockerfile }
+          - { name: shadowtrace, context: ".", dockerfile: services/shadowtrace/Dockerfile }
+          - { name: chaineye, context: ".", dockerfile: services/chaineye/Dockerfile }
+          - { name: frontend, context: frontend, dockerfile: frontend/Dockerfile }
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Build Frontend Production Bundle
-        working-directory: frontend
-        run: npm run build
+      - name: Build ${{ matrix.service.name }}
+        run: |
+          docker build -f ${{ matrix.service.dockerfile }} -t eob-${{ matrix.service.name }}:ci ${{ matrix.service.context }}

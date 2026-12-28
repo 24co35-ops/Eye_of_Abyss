@@ -7,12 +7,11 @@ Trained on Elliptic-style transaction features to classify wallet entities into:
 from __future__ import annotations
 
 import math
-from typing import Optional, Sequence
 
 try:
     import torch
-    import torch.nn as nn
     import torch.nn.functional as F
+    from torch import nn
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False

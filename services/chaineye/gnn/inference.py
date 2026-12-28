@@ -5,13 +5,16 @@ Extracts 16-dim node features, builds adjacency matrices, and executes classific
 
 from __future__ import annotations
 
+import hashlib
 import math
-from typing import Any, Sequence
+import os
+from pathlib import Path
+from typing import Any
 
 import networkx as nx
 
 from services.chaineye.attribution.vasp_registry import get_vasp_attribution
-from services.chaineye.gnn.model import GraphSAGEClassifier, HAS_TORCH
+from services.chaineye.gnn.model import HAS_TORCH, GraphSAGEClassifier
 
 if HAS_TORCH:
     import torch
@@ -114,70 +117,80 @@ def extract_node_features_16dim(
 
 
 class GNNInferenceService:
-    """Wrapper providing model initialization, weight loading, and inference execution."""
+    """Wrapper providing checkpointed model loading and honest heuristic fallback."""
 
-    def __init__(self):
+    def __init__(self, weights_path: str | None = None):
         self.model = None
-        if HAS_TORCH:
+        self.checkpoint_loaded = False
+        self.model_hash = "none"
+        self.model_id = "vasp-registry-heuristic"
+        resolved = weights_path or os.getenv("CHAIN_EYE_GNN_WEIGHTS", "").strip()
+        if HAS_TORCH and resolved and Path(resolved).is_file():
             try:
-                self.model = GraphSAGEClassifier(in_dim=16, hidden_dim=64, embed_dim=32)
-                self.model.eval()
+                model = GraphSAGEClassifier(in_dim=16, hidden_dim=64, embed_dim=32)
+                state = torch.load(resolved, map_location="cpu", weights_only=True)
+                model.load_state_dict(state)
+                model.eval()
+                self.model = model
+                self.checkpoint_loaded = True
+                self.model_hash = "sha256:" + hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
+                self.model_id = "graphsage-elliptic-v1"
             except Exception:
                 self.model = None
+                self.checkpoint_loaded = False
 
     def classify_graph(
-        self, G: nx.DiGraph, root_address: str, peeling_sources: set[str] = None
+        self, G: nx.DiGraph, root_address: str, peeling_sources: set[str] | None = None
     ) -> dict[str, Any]:
-        """
-        Executes GNN node classification over the transaction graph.
-        Returns classifications per node, primary target attribution, and overall confidence.
-        """
+        """Classify nodes using loaded checkpoint, or heuristic registry lookup without fabricated confidence."""
         peeling = peeling_sources or set()
         node_ids, feats, adj = extract_node_features_16dim(G, root_address, peeling)
 
         if not node_ids:
             return {
+                "mode": "live" if self.checkpoint_loaded else "heuristic",
+                "model_id": self.model_id,
+                "model_hash": self.model_hash,
                 "root_category": "unknown",
-                "confidence": 0.50,
+                "confidence": None,
                 "attributed_vasp": "Unknown",
-                "vasp_confidence": 0.0,
+                "vasp_confidence": None,
                 "node_predictions": {},
             }
 
-        node_preds = {}
+        node_preds: dict[str, Any] = {}
         root_cat = "unknown"
-        root_conf = 0.85
+        root_conf: float | None = None
         top_vasp = "Unknown"
-        top_vasp_conf = 0.0
+        top_vasp_conf: float | None = None
 
-        if HAS_TORCH and self.model is not None:
+        if HAS_TORCH and self.checkpoint_loaded and self.model is not None:
             with torch.no_grad():
                 x_tensor = torch.tensor(feats, dtype=torch.float32)
                 adj_tensor = torch.tensor(adj, dtype=torch.float32)
                 cat_probs, vasp_probs, _ = self.model(x_tensor, adj_tensor)
 
                 for i, nid in enumerate(node_ids):
-                    # Check if exact VASP already known from database
                     known = get_vasp_attribution(nid)
                     if known:
                         c_name = known.category
-                        c_conf = 0.98
+                        c_conf: float | None = 1.0
                         v_name = known.name
-                        v_conf = 0.95
+                        v_conf: float | None = 1.0
                     else:
                         cat_idx = int(torch.argmax(cat_probs[i]).item())
                         c_name = GraphSAGEClassifier.CATEGORIES[cat_idx]
-                        c_conf = float(cat_probs[i][cat_idx].item())
+                        c_conf = round(float(cat_probs[i][cat_idx].item()), 3)
 
                         vasp_idx = int(torch.argmax(vasp_probs[i]).item())
                         v_name = GraphSAGEClassifier.VASPS[vasp_idx]
-                        v_conf = float(vasp_probs[i][vasp_idx].item())
+                        v_conf = round(float(vasp_probs[i][vasp_idx].item()), 3)
 
                     node_preds[nid] = {
                         "category": c_name,
-                        "confidence": round(c_conf, 3),
+                        "confidence": c_conf,
                         "vasp": v_name,
-                        "vasp_confidence": round(v_conf, 3),
+                        "vasp_confidence": v_conf,
                     }
 
                     if nid.lower() == root_address.lower():
@@ -185,50 +198,60 @@ class GNNInferenceService:
                         root_conf = c_conf
                         top_vasp = v_name
                         top_vasp_conf = v_conf
-        else:
-            # Fallback heuristic inference
-            for i, nid in enumerate(node_ids):
-                known = get_vasp_attribution(nid)
-                if known:
-                    c_name = known.category
-                    c_conf = 0.98
-                    v_name = known.name
-                    v_conf = 0.95
-                elif nid in peeling:
-                    c_name = "mule"
-                    c_conf = 0.88
-                    v_name = "FixedFloat"
-                    v_conf = 0.75
-                else:
-                    c_name = "unknown"
-                    c_conf = 0.70
-                    v_name = "Binance"
-                    v_conf = 0.65
 
-                node_preds[nid] = {
-                    "category": c_name,
-                    "confidence": round(c_conf, 3),
-                    "vasp": v_name,
-                    "vasp_confidence": round(v_conf, 3),
-                }
+            for pred in node_preds.values():
+                vc = pred.get("vasp_confidence")
+                if pred["vasp"] != "Unknown" and vc is not None and (top_vasp_conf is None or vc > top_vasp_conf):
+                    top_vasp = pred["vasp"]
+                    top_vasp_conf = vc
 
-                if nid.lower() == root_address.lower():
-                    root_cat = c_name
-                    root_conf = c_conf
-                    top_vasp = v_name
-                    top_vasp_conf = v_conf
+            return {
+                "mode": "live",
+                "model_id": self.model_id,
+                "model_hash": self.model_hash,
+                "root_category": root_cat,
+                "confidence": round(root_conf, 3) if root_conf is not None else None,
+                "attributed_vasp": top_vasp,
+                "vasp_confidence": round(top_vasp_conf, 3) if top_vasp_conf is not None else None,
+                "node_predictions": node_preds,
+            }
 
-        # Search graph for any high-confidence VASP cashout destination
-        for nid, pred in node_preds.items():
-            if pred["vasp"] != "Unknown" and pred["vasp_confidence"] > top_vasp_conf:
-                top_vasp = pred["vasp"]
-                top_vasp_conf = pred["vasp_confidence"]
+        # No trained GNN checkpoint loaded: heuristic/exact-registry lookup only, no confidence score
+        for nid in node_ids:
+            known = get_vasp_attribution(nid)
+            if known:
+                c_name = known.category
+                v_name = known.name
+            else:
+                c_name = "unknown"
+                v_name = "Unknown"
+
+            node_preds[nid] = {
+                "category": c_name,
+                "confidence": None,
+                "vasp": v_name,
+                "vasp_confidence": None,
+                "peeling_suspect": nid in peeling,
+            }
+
+            if nid.lower() == root_address.lower():
+                root_cat = c_name
+                top_vasp = v_name
+
+        if top_vasp == "Unknown":
+            for pred in node_preds.values():
+                if pred["vasp"] != "Unknown":
+                    top_vasp = pred["vasp"]
+                    break
 
         return {
+            "mode": "heuristic",
+            "model_id": self.model_id,
+            "model_hash": "none",
             "root_category": root_cat,
-            "confidence": round(root_conf, 3),
+            "confidence": None,
             "attributed_vasp": top_vasp,
-            "vasp_confidence": round(top_vasp_conf, 3),
+            "vasp_confidence": None,
             "node_predictions": node_preds,
         }
 

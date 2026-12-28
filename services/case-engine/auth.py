@@ -5,15 +5,20 @@ Delegates crypto to shared.auth; stores users in PostgreSQL via db.User.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
-from datetime import datetime, timezone
-from typing import Annotated, List, Optional
+import time
+from collections import OrderedDict
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Response, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from services.case_engine.db import AuditLog, User, get_db
 
 # shared is on PYTHONPATH in all containers
 from shared.auth import (
@@ -26,9 +31,9 @@ from shared.auth import (
     decode_refresh_token,
     get_current_user,
     hash_password,
-    is_token_revoked,
     require_role,
     revoke_token,
+    rotate_refresh_token,
     verify_password,
     verify_wallet_sig,
 )
@@ -41,8 +46,6 @@ from shared.schemas import (
     UserResponse,
     WalletLoginRequest,
 )
-
-from db import AuditLog, User, get_db
 
 DB          = Annotated[AsyncSession, Depends(get_db)]
 CurrentUser = Annotated[TokenPayload, Depends(get_current_user)]
@@ -84,6 +87,45 @@ async def _log(db: AsyncSession, actor: str, action: str, detail: dict = None, c
     await db.commit()
 
 
+_USED_INVITE_TOKENS: OrderedDict[str, float] = OrderedDict()
+_INVITE_TTL_SECONDS = 30 * 86400
+
+
+def _consume_invite_token(provided: str, expected: str) -> None:
+    """Verify INVITE_TOKEN in constant time and enforce single-use via Redis SETNX + TTL."""
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail="Valid invite token required for registration",
+        )
+    tok_digest = hashlib.sha256(provided.encode("utf-8")).hexdigest()
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if redis_url:
+        try:
+            import redis
+            r = redis.from_url(redis_url, socket_timeout=1.5, socket_connect_timeout=1.5)
+            acquired = bool(r.set(f"eob:invite:{tok_digest}", "1", ex=_INVITE_TTL_SECONDS, nx=True))
+            if not acquired:
+                raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Invite token has already been used")
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Invite verification store unavailable: {exc}",
+            ) from exc
+
+    now = time.time()
+    exp = _USED_INVITE_TOKENS.get(tok_digest)
+    if exp is not None and exp > now:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Invite token has already been used")
+    _USED_INVITE_TOKENS[tok_digest] = now + _INVITE_TTL_SECONDS
+    _USED_INVITE_TOKENS.move_to_end(tok_digest)
+    while len(_USED_INVITE_TOKENS) > 1024:
+        _USED_INVITE_TOKENS.popitem(last=False)
+
+
 # ── Register ──────────────────────────────────────────────────────────────────
 
 @router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
@@ -91,9 +133,9 @@ async def register(
     body: RegisterRequest,
     response: Response,
     db: DB,
-    caller_creds: Annotated[Optional[HTTPAuthorizationCredentials], Depends(bearer)] = None,
+    caller_creds: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)] = None,
 ):
-    # Production invite token enforcement: registration must be disabled or require invite token
+    # Production invite token enforcement: registration must be disabled or require single-use invite token
     if is_production():
         invite_token = os.getenv("INVITE_TOKEN", "").strip()
         if not invite_token:
@@ -101,11 +143,7 @@ async def register(
                 status.HTTP_403_FORBIDDEN,
                 detail="Registration is disabled in production. Accounts must be provisioned by an administrator.",
             )
-        if not body.invite_token or body.invite_token != invite_token:
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN,
-                detail="Valid invite token required for registration",
-            )
+        _consume_invite_token(body.invite_token or "", invite_token)
 
     existing = await db.scalar(select(User).where(User.email == body.email))
     if existing:
@@ -203,21 +241,17 @@ async def refresh_token(response: Response, db: DB, refresh: str | None = Cookie
     if not refresh:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="No refresh token")
     token_data = decode_refresh_token(refresh)
-    user_id, jti = token_data.sub, token_data.jti
+    user_id = token_data.sub
 
-    # Check if token JTI was revoked
-    if is_token_revoked(jti):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Refresh token has been revoked")
-
-    # Invalidate old token immediately (refresh token rotation)
-    revoke_token(jti)
+    # Single-use rotation with family-wide revocation on reuse
+    fam = rotate_refresh_token(token_data)
 
     user = await db.get(User, UUID(user_id))
     if not user or not user.is_active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="User not found or deactivated")
 
     access      = create_access_token(str(user.user_id), user.role, user.email)
-    new_refresh = create_refresh_token(str(user.user_id))
+    new_refresh = create_refresh_token(str(user.user_id), family_id=fam)
     _set_refresh_cookie(response, new_refresh)
     return TokenResponse(access_token=access)
 
@@ -241,7 +275,7 @@ async def logout(response: Response, refresh: str | None = Cookie(default=None, 
 users_router = APIRouter(prefix="/users", tags=["users"])
 
 
-@users_router.get("", response_model=List[UserResponse])
+@users_router.get("", response_model=list[UserResponse])
 async def list_users(
     db: DB,
     _: Annotated[TokenPayload, Depends(require_role(Role.OWNER))],
@@ -260,6 +294,16 @@ async def get_user(user_id: UUID, db: DB, _: Annotated[TokenPayload, Depends(req
     return _user_response(user)
 
 
+async def _active_owner_count(db: AsyncSession) -> int:
+    count = await db.scalar(
+        select(func.count(User.user_id)).where(
+            User.role == Role.OWNER.value,
+            User.is_active.is_(True),
+        )
+    )
+    return int(count or 0)
+
+
 @users_router.patch("/{user_id}", response_model=UserResponse)
 async def update_user(
     user_id: UUID,
@@ -270,13 +314,32 @@ async def update_user(
     user = await db.get(User, user_id)
     if not user:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="User not found")
+    if str(user.user_id) == caller.sub and body.is_active is False:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Cannot deactivate your own account")
+
+    will_demote_owner = (
+        user.role == Role.OWNER.value
+        and body.role is not None
+        and body.role != Role.OWNER.value
+    )
+    will_deactivate_owner = (
+        user.role == Role.OWNER.value
+        and user.is_active
+        and body.is_active is False
+    )
+    if (will_demote_owner or will_deactivate_owner) and await _active_owner_count(db) <= 1:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="Cannot demote or deactivate the last active OWNER",
+        )
+
     if body.role is not None:
         user.role = body.role
     if body.is_active is not None:
         user.is_active = body.is_active
     await db.commit()
     await db.refresh(user)
-    await _log(db, caller.email, "UPDATE_USER", {"target": str(user_id), "changes": body.dict(exclude_none=True)})
+    await _log(db, caller.email, "UPDATE_USER", {"target": str(user_id), "changes": body.model_dump(exclude_none=True)})
     return _user_response(user)
 
 
@@ -289,6 +352,13 @@ async def delete_user(
     user = await db.get(User, user_id)
     if not user:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="User not found")
+    if str(user.user_id) == caller.sub:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Cannot deactivate or delete your own account")
+    if user.role == Role.OWNER.value and user.is_active and await _active_owner_count(db) <= 1:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="Cannot delete the last active OWNER",
+        )
     await db.delete(user)
     await db.commit()
     await _log(db, caller.email, "DELETE_USER", {"target": str(user_id)})

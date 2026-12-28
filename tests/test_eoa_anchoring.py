@@ -113,6 +113,8 @@ def isolated_anchor_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
 
 
 def _make_evidence(case_id, idx: int = 1) -> EvidenceObject:
+    from shared.provenance import Provenance
+
     ev = EvidenceObject(
         case_id=case_id,
         module_id="shadowtrace",
@@ -121,6 +123,13 @@ def _make_evidence(case_id, idx: int = 1) -> EvidenceObject:
         confidence=0.9,
         confidence_tier="high",
         payload={"idx": idx},
+        provenance=Provenance(
+            mode="heuristic",
+            provider="shadowtrace.stylometry",
+            model_id="stylometry-knn-v1",
+            model_hash="none",
+        ),
+        ipfs_cid="bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
     )
     ev.hash_sha256 = compute_canonical_evidence_hash(ev.model_dump(mode="json"))
     return ev

@@ -10,19 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-# Add project root and services to path
-_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(_ROOT))
-sys.path.insert(0, str(_ROOT / "shared"))
-sys.path.insert(0, str(_ROOT / "services" / "case-engine"))
-sys.path.insert(0, "/app")
-sys.path.insert(0, "/shared")
-
-try:
-    from shared.runtime_config import is_production, validate_secret
-except ImportError:
-    from runtime_config import is_production, validate_secret
-
+from shared.runtime_config import is_production, validate_secret
 from shared.schemas import Artifact, CaseFile, CrossModuleSignals, EvidenceObject
 
 # ── Owner account seeding ─────────────────────────────────────────────────────

@@ -9,14 +9,7 @@ from uuid import UUID, uuid4
 
 from faker import Faker
 
-try:
-    from shared.schemas import CriminalActorProfile
-except ImportError:
-    # Fallback if shared is not installed in PYTHONPATH
-    import sys
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from shared.schemas import CriminalActorProfile
+from shared.schemas import CriminalActorProfile
 
 fake = Faker()
 

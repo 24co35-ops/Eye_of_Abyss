@@ -6,9 +6,10 @@ Extracts behavioral, temporal, and flow features from wallet history and complai
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Optional, Sequence
+from datetime import UTC, datetime
+from typing import Any
 
 from services.chaineye.graph.explorer import TransactionRecord
 
@@ -39,13 +40,13 @@ class WithdrawalFeatures:
 
 def extract_withdrawal_features(
     transactions: Sequence[TransactionRecord],
-    complaint_timestamp: Optional[datetime] = None,
-    actor_profile: Optional[dict[str, Any]] = None,
+    complaint_timestamp: datetime | None = None,
+    actor_profile: dict[str, Any] | None = None,
 ) -> WithdrawalFeatures:
     """
     Extracts structured feature vector from on-chain transactions and optional complaint context.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if not transactions:
         return WithdrawalFeatures(
             inflow_amount_usd=50000.0,

@@ -7,7 +7,6 @@ mixers, bridges, OTC desks, and known illicit clusters.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 
 @dataclass(frozen=True)
@@ -227,7 +226,8 @@ KNOWN_PATTERNS = [
 
 def load_custom_vasp_directory(file_path: str) -> int:
     """Load and register custom labeled address mapping from a JSON file."""
-    import json, os
+    import json
+    import os
     if not os.path.exists(file_path):
         return 0
     try:
@@ -249,7 +249,7 @@ def load_custom_vasp_directory(file_path: str) -> int:
         return 0
 
 
-def get_vasp_attribution(address: str) -> Optional[EntityInfo]:
+def get_vasp_attribution(address: str) -> EntityInfo | None:
     """
     Looks up address in curated VASP database.
     Normalizes hex addresses to lowercase.

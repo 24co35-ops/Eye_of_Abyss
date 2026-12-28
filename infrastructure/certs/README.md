@@ -21,3 +21,4 @@ cp /etc/letsencrypt/live/eob.example.com/fullchain.pem infrastructure/certs/
 cp /etc/letsencrypt/live/eob.example.com/privkey.pem infrastructure/certs/
 chmod 600 infrastructure/certs/privkey.pem
 ```
+

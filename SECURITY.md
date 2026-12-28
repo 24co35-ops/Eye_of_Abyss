@@ -55,3 +55,4 @@ While the platform has been hardened against common application and network atta
    Rotate `POSTGRES_PASSWORD`, `NEO4J_PASSWORD`, and `REDIS_PASSWORD` during scheduled maintenance windows, updating both the database container and application environment variables simultaneously.
 3. **Audit Log Retention**:
    Case state transitions and evidence submissions are logged in the `audit_logs` database table and optionally broadcast to webhooks. Back up database tables regularly using `scripts/backup.py`.
+

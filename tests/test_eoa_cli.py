@@ -115,3 +115,4 @@ def test_cli_modules_command(capsys):
     mods = json.loads(capsys.readouterr().out)
     ids = {m["module_id"] for m in mods}
     assert {"voiceguard", "shadowtrace", "chaineye"}.issubset(ids)
+

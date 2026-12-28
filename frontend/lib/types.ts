@@ -18,19 +18,29 @@ export interface ArtifactRecord {
   size_bytes?: number;
 }
 
+export interface ProvenanceRecord {
+  mode: "live" | "simulated" | "heuristic";
+  provider: string;
+  model_id: string;
+  model_hash: string;
+  canonicalization_version: string;
+  tool_version: string;
+}
+
 export interface EvidenceRecord {
   evidence_id: string;
   case_id: string;
   module_id: "voiceguard" | "shadowtrace" | "chaineye";
   submitted_by?: string;
   created_by?: string;
-  verdict: Record<string, any>;
+  verdict: Record<string, any> | string;
   verdict_code?: string;
-  confidence: number;
-  confidence_tier?: "high" | "medium" | "low";
+  confidence: number | null;
+  confidence_tier?: "high" | "medium" | "low" | "unknown";
+  provenance?: ProvenanceRecord;
   artifacts: ArtifactRecord[];
   hash_sha256: string;
-  chain_anchor?: Record<string, any> | null;
+  chain_anchor?: Record<string, any> | string | null;
   ipfs_cid?: string | null;
   created_at?: string;
 }

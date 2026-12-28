@@ -146,3 +146,4 @@ class S3ArtifactStore(ArtifactStore):
 
     def read_bytes(self, storage_uri: str, expected_sha256: Optional[str] = None) -> bytes:
         raise NotImplementedError("Direct byte reads via S3 URI should use presigned URLs")
+

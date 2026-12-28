@@ -3,8 +3,8 @@ from .model import WithdrawalPredictionResult, WithdrawalPredictor, withdrawal_p
 
 __all__ = [
     "WithdrawalFeatures",
-    "extract_withdrawal_features",
-    "WithdrawalPredictor",
     "WithdrawalPredictionResult",
+    "WithdrawalPredictor",
+    "extract_withdrawal_features",
     "withdrawal_predictor",
 ]

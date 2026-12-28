@@ -7,19 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 from uuid import UUID, uuid4
 
-_ROOT = Path(__file__).resolve().parents[2]
-_SVC = _ROOT / "services" / "shadowtrace"
-for p in [str(_SVC), str(_ROOT / "shared"), str(_ROOT)]:
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
 from eoa.core.interfaces import AnalysisError, EvidenceModule, ModuleInput, compute_canonical_evidence_hash
+from shared.canonical import CANONICALIZATION_VERSION
+from shared.provenance import Provenance
 from shared.schemas import Artifact, EvidenceObject
 
 logger = logging.getLogger("eoa.shadowtrace")
@@ -42,7 +37,7 @@ class ShadowTraceModule:
     async def is_ready(self) -> bool:
         if not self._initialized:
             try:
-                from corpus import get_all_profiles, load_synthetic_corpus
+                from services.shadowtrace.corpus import get_all_profiles, load_synthetic_corpus
                 profiles = get_all_profiles()
                 if not profiles:
                     load_synthetic_corpus(30)
@@ -63,9 +58,9 @@ class ShadowTraceModule:
         loop = asyncio.get_event_loop()
 
         def _attribute():
-            from stylometry import extract_fingerprint, lexical_features, syntactic_features
-            from stylometry.vectorstore import knn_search
-            from temporal.analysis import temporal_profile
+            from services.shadowtrace.stylometry import extract_fingerprint, lexical_features, syntactic_features
+            from services.shadowtrace.stylometry.vectorstore import knn_search
+            from services.shadowtrace.temporal.analysis import temporal_profile
 
             # 1. Stylometric extraction
             query_vec = extract_fingerprint(sample_text)
@@ -97,28 +92,27 @@ class ShadowTraceModule:
         except Exception as exc:
             raise AnalysisError(self.module_id, f"Stylometric analysis failed: {exc}", exc)
 
-        # 3. Determine attribution & confidence
+        # 3. Determine attribution honestly (heuristic k-NN cosine similarity, confidence=None)
         if top_matches:
             top_match = top_matches[0]
-            confidence = float(top_match.get("similarity", 0.0))
+            similarity = float(top_match.get("similarity", 0.0))
             matched_actor_id = top_match.get("actor_id")
             matched_handle = top_match.get("handle")
             archetype = top_match.get("metadata", {}).get("archetype", "unknown")
         else:
             top_match = None
-            confidence = 0.0
+            similarity = 0.0
             matched_actor_id = None
             matched_handle = "unattributed"
             archetype = "unknown"
 
-        if confidence >= 0.75:
-            verdict_code = "ATTRIBUTED"
-            tier: Literal["high", "medium", "low"] = "high" if confidence >= 0.85 else "medium"
-            verdict_text = f"Actor attributed to known cluster: {matched_handle} ({archetype})"
-        else:
-            verdict_code = "UNATTRIBUTED"
-            tier = "low"
-            verdict_text = "Text sample does not match any known actor cluster with high confidence"
+        verdict_code = "HEURISTIC_NEAREST_CLUSTER" if similarity >= 0.75 else "UNATTRIBUTED"
+        tier: Literal["high", "medium", "low", "unknown"] = "unknown"
+        verdict_text = (
+            f"[HEURISTIC] Nearest corpus cluster: {matched_handle} ({archetype}, cosine={similarity:.3f}) — uncalibrated without trained verifier"
+            if top_matches
+            else "[HEURISTIC] Text sample does not match any known actor cluster"
+        )
 
         now = datetime.now(timezone.utc)
         case_uuid = input_data.case_id or uuid4()
@@ -126,6 +120,7 @@ class ShadowTraceModule:
         payload = {
             "text_length": len(sample_text),
             "word_count": len(sample_text.split()),
+            "top_similarity": round(similarity, 4),
             "top_match": top_match,
             "all_matches": top_matches[:5],
             "temporal_profile": temporal_res,
@@ -146,6 +141,7 @@ class ShadowTraceModule:
             )
         ]
 
+        from services.shadowtrace.stylometry import active_vector_spec
         ev = EvidenceObject(
             evidence_id=uuid4(),
             case_id=case_uuid,
@@ -154,9 +150,18 @@ class ShadowTraceModule:
             created_by=input_data.officer_id,
             verdict=verdict_text,
             verdict_code=verdict_code,
-            confidence=confidence,
+            confidence=None,
             confidence_tier=tier,
             payload=payload,
+            provenance=Provenance(
+                mode="heuristic",
+                provider="shadowtrace.stylometry",
+                model_id=active_vector_spec(),
+                model_hash="none",
+                canonicalization_version=CANONICALIZATION_VERSION,
+                tool_version="1.0.0",
+            ),
+            canonicalization_version=CANONICALIZATION_VERSION,
             artifacts=artifacts,
             submitted_by=input_data.officer_id,
             submitted_at=now,
