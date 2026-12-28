@@ -41,12 +41,14 @@ def test_voiceguard_uncheckpointed_emits_heuristic_with_none_confidence(monkeypa
 
 
 def test_voiceguard_loaded_ecapa_checkpoint_emits_live_with_model_hash(tmp_path, monkeypatch):
+    import librosa
     import services.voiceguard.inference.model as im
     from services.voiceguard.preprocessing import N_MFCC, SAMPLE_RATE, WINDOW_SAMPLES
-    import librosa
+    from shared.checkpoints import write_checkpoint_manifest
 
     ckpt = tmp_path / "ecapa_test.pt"
     torch.save(im.ECAPATDNN(in_channels=40, channels=128, num_classes=4).state_dict(), ckpt)
+    write_checkpoint_manifest(ckpt, model_id="ecapa-tdnn", version="1.0.0", metrics={"eer": 0.04})
 
     monkeypatch.delenv("VOICEGUARD_SPOOF_MODEL", raising=False)
     monkeypatch.setenv("VOICEGUARD_ECAPA_WEIGHTS", str(ckpt))
@@ -115,4 +117,69 @@ def test_chaineye_unloaded_models_emit_heuristic_none_confidence():
     assert res.mode == "heuristic"
     assert res.confidence is None
     assert res.freeze_urgency == "UNKNOWN"
+
+
+def test_unsigned_and_tampered_checkpoints_rejected_to_heuristic(tmp_path, monkeypatch):
+    """Unsigned or tampered checkpoint files must be rejected with fallback to heuristic mode."""
+    import services.voiceguard.inference.model as im
+    from services.chaineye.gnn.inference import GNNInferenceService
+    from shared.checkpoints import audit_configured_checkpoints, verify_checkpoint, write_checkpoint_manifest
+
+    # 1. Unsigned weights file (no .manifest.json)
+    unsigned = tmp_path / "unsigned_ecapa.pt"
+    torch.save(im.ECAPATDNN(in_channels=40, channels=128, num_classes=4).state_dict(), unsigned)
+    assert verify_checkpoint(unsigned).ok is False
+
+    monkeypatch.setenv("VOICEGUARD_ECAPA_WEIGHTS", str(unsigned))
+    im.load_models()
+    assert im.get_device_info()["mode"] == "heuristic"
+
+    # 2. Signed then tampered weights file
+    write_checkpoint_manifest(unsigned, model_id="ecapa-tdnn")
+    assert verify_checkpoint(unsigned).ok is True
+    unsigned.write_bytes(b"corrupted-tampered-bytes")
+    ver = verify_checkpoint(unsigned)
+    assert ver.ok is False
+    assert "mismatch" in ver.reason
+
+    # 3. ChainEye GNN rejects tampered checkpoint and stays heuristic
+    gnn_ckpt = tmp_path / "gnn.pt"
+    gnn_ckpt.write_bytes(b"initial-weights")
+    write_checkpoint_manifest(gnn_ckpt, model_id="graphsage-v1")
+    gnn_ckpt.write_bytes(b"tampered-weights")
+    svc = GNNInferenceService(weights_path=str(gnn_ckpt))
+    assert svc.checkpoint_loaded is False
+    assert svc.model_hash == "none"
+
+    audit = audit_configured_checkpoints()
+    assert audit["VOICEGUARD_ECAPA_WEIGHTS"]["verified"] is False
+    assert audit["VOICEGUARD_ECAPA_WEIGHTS"]["mode"] == "heuristic"
+    monkeypatch.delenv("VOICEGUARD_ECAPA_WEIGHTS", raising=False)
+    im.load_models()
+
+
+def test_eval_harness_computes_eer_macro_f1_and_mae(tmp_path):
+    """data-pipeline/eval_harness.py produces exact EER, macro-F1, and MAE metrics."""
+    import importlib.util
+    import json
+
+    spec = importlib.util.spec_from_file_location("eval_harness", "data-pipeline/eval_harness.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ds = {
+        "voiceguard": {"y_true": [0, 0, 1, 1], "y_score": [0.1, 0.2, 0.8, 0.9]},
+        "shadowtrace": {"y_true": ["a", "a", "b", "b"], "y_pred": ["a", "b", "b", "b"]},
+        "chaineye": {"y_true": [4.0, 8.0], "y_pred": [5.0, 6.0]},
+    }
+    in_p = tmp_path / "eval_in.json"
+    in_p.write_text(json.dumps(ds), encoding="utf-8")
+    out_p = tmp_path / "eval_out.json"
+    assert mod.main(["--input", str(in_p), "--output", str(out_p)]) == 0
+    rep = json.loads(out_p.read_text(encoding="utf-8"))
+    assert rep["models"]["voiceguard"]["eer"] == 0.0
+    assert 0.7 < rep["models"]["shadowtrace"]["macro_f1"] < 0.75
+    assert rep["models"]["chaineye"]["mae"] == 1.5
+
 

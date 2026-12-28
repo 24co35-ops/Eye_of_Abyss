@@ -5,10 +5,8 @@ Extracts 16-dim node features, builds adjacency matrices, and executes classific
 
 from __future__ import annotations
 
-import hashlib
 import math
 import os
-from pathlib import Path
 from typing import Any
 
 import networkx as nx
@@ -125,19 +123,23 @@ class GNNInferenceService:
         self.model_hash = "none"
         self.model_id = "vasp-registry-heuristic"
         resolved = weights_path or os.getenv("CHAIN_EYE_GNN_WEIGHTS", "").strip()
-        if HAS_TORCH and resolved and Path(resolved).is_file():
-            try:
-                model = GraphSAGEClassifier(in_dim=16, hidden_dim=64, embed_dim=32)
-                state = torch.load(resolved, map_location="cpu", weights_only=True)
-                model.load_state_dict(state)
-                model.eval()
-                self.model = model
-                self.checkpoint_loaded = True
-                self.model_hash = "sha256:" + hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
-                self.model_id = "graphsage-elliptic-v1"
-            except Exception:
-                self.model = None
-                self.checkpoint_loaded = False
+        if HAS_TORCH and resolved:
+            from shared.checkpoints import verify_checkpoint
+
+            ver = verify_checkpoint(resolved)
+            if ver.ok:
+                try:
+                    model = GraphSAGEClassifier(in_dim=16, hidden_dim=64, embed_dim=32)
+                    state = torch.load(resolved, map_location="cpu", weights_only=True)
+                    model.load_state_dict(state)
+                    model.eval()
+                    self.model = model
+                    self.checkpoint_loaded = True
+                    self.model_hash = ver.model_hash
+                    self.model_id = (ver.manifest or {}).get("model_id", "graphsage-elliptic-v1")
+                except Exception:
+                    self.model = None
+                    self.checkpoint_loaded = False
 
     def classify_graph(
         self, G: nx.DiGraph, root_address: str, peeling_sources: set[str] | None = None

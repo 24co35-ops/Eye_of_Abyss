@@ -11,10 +11,8 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
 import sys
 import time
-from pathlib import Path
 from typing import Dict, List
 
 from data_pipeline.core.actor_generator import generate_actor_profiles
@@ -38,15 +36,15 @@ def cmd_generate(args: argparse.Namespace) -> None:
     posts_per_actor: int = args.posts_per_actor
     use_llm: bool = args.use_llm
 
-    print(f"\n=======================================================")
-    print(f"  Eye of Abyss -- Synthetic Training Data Generator")
-    print(f"=======================================================")
+    print("\n=======================================================")
+    print("  Eye of Abyss -- Synthetic Training Data Generator")
+    print("=======================================================")
     print(f"  Count:            {count} actor profiles")
     print(f"  Archetypes:       {', '.join(archetypes)}")
     print(f"  Posts / Actor:    {posts_per_actor}")
     print(f"  Use LLM (Claude): {use_llm}")
     print(f"  Output Directory: {output_dir}")
-    print(f"=======================================================\n")
+    print("=======================================================\n")
 
     # 1. Generate CriminalActorProfiles
     logger.info("Generating %d CriminalActorProfile records...", count)
@@ -84,15 +82,15 @@ def cmd_generate(args: argparse.Namespace) -> None:
     graph_path = export_actor_graph(actors, transactions, output_dir=output_dir)
 
     elapsed = round(time.time() - t0, 2)
-    print(f"\n=======================================================")
+    print("\n=======================================================")
     print(f"  Generation Complete in {elapsed}s")
-    print(f"=======================================================")
+    print("=======================================================")
     print(f"  [+] ShadowTrace Corpus:  {corpus_path}")
     print(f"  [+] ChainEye TXs:        {tx_path} ({len(transactions)} rows)")
     print(f"  [+] NCRP Complaints:     {comp_path} ({len(complaints)} rows)")
     print(f"  [+] Unified Actor Graph: {graph_path}")
-    print(f"  [+] All data tagged:     data_source: synthetic")
-    print(f"=======================================================\n")
+    print("  [+] All data tagged:     data_source: synthetic")
+    print("=======================================================\n")
 
 
 def main() -> None:

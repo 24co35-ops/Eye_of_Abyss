@@ -170,50 +170,56 @@ def load_models() -> None:
     loaded_ids: list[str] = []
     loaded_hashes: list[str] = []
 
-    # 1. Branch A: only load an explicit spoof-detection checkpoint (never base wav2vec2 + random head)
+    # 1. Branch A: only load an explicit spoof-detection checkpoint with verified manifest
+    from shared.checkpoints import verify_checkpoint
+
     spoof_model = os.environ.get("VOICEGUARD_SPOOF_MODEL", "").strip()
     if spoof_model:
-        try:
-            from transformers import (
-                AutoFeatureExtractor,
-                AutoModelForAudioClassification,
-            )
-            _wav2vec_processor = AutoFeatureExtractor.from_pretrained(spoof_model)
-            _wav2vec_model = AutoModelForAudioClassification.from_pretrained(spoof_model)
-            _wav2vec_model.to(dev)
-            _wav2vec_model.eval()
-            _wav2vec_checkpoint_loaded = True
-            loaded_ids.append(spoof_model)
-            sp_path = Path(spoof_model)
-            if sp_path.is_file():
-                loaded_hashes.append(_file_sha256(sp_path))
-            else:
-                loaded_hashes.append("hf:" + hashlib.sha256(spoof_model.encode("utf-8")).hexdigest()[:16])
-            logger.info("Branch A verified spoof checkpoint loaded: %s", spoof_model)
-        except Exception as exc:
-            logger.warning("Configured VOICEGUARD_SPOOF_MODEL (%s) failed to load (%s); Branch A disabled.", spoof_model, exc)
-            _wav2vec_model = None
-            _wav2vec_processor = None
-            _wav2vec_checkpoint_loaded = False
+        ver_a = verify_checkpoint(spoof_model)
+        if not ver_a.ok:
+            logger.warning("VOICEGUARD_SPOOF_MODEL rejected (%s); Branch A disabled.", ver_a.reason)
+        else:
+            try:
+                from transformers import (
+                    AutoFeatureExtractor,
+                    AutoModelForAudioClassification,
+                )
+                _wav2vec_processor = AutoFeatureExtractor.from_pretrained(spoof_model)
+                _wav2vec_model = AutoModelForAudioClassification.from_pretrained(spoof_model)
+                _wav2vec_model.to(dev)
+                _wav2vec_model.eval()
+                _wav2vec_checkpoint_loaded = True
+                loaded_ids.append(spoof_model)
+                loaded_hashes.append(ver_a.model_hash)
+                logger.info("Branch A verified spoof checkpoint loaded: %s (%s)", spoof_model, ver_a.model_hash)
+            except Exception as exc:
+                logger.warning("Configured VOICEGUARD_SPOOF_MODEL (%s) failed to load (%s); Branch A disabled.", spoof_model, exc)
+                _wav2vec_model = None
+                _wav2vec_processor = None
+                _wav2vec_checkpoint_loaded = False
 
-    # 2. Branch B: only use ECAPA-TDNN when verified checkpoint weights exist on disk
+    # 2. Branch B: only use ECAPA-TDNN when verified checkpoint weights & manifest exist on disk
     ecapa_weights = os.environ.get("VOICEGUARD_ECAPA_WEIGHTS", "").strip()
-    if ecapa_weights and Path(ecapa_weights).is_file():
-        try:
-            ecapa_path = Path(ecapa_weights)
-            model = ECAPATDNN(in_channels=40, channels=128, num_classes=4).to(dev)
-            state = torch.load(ecapa_path, map_location=dev, weights_only=True)
-            model.load_state_dict(state)
-            model.eval()
-            _ecapa_model = model
-            _ecapa_checkpoint_loaded = True
-            loaded_ids.append("ecapa-tdnn")
-            loaded_hashes.append(_file_sha256(ecapa_path))
-            logger.info("Branch B verified ECAPA-TDNN weights loaded from %s", ecapa_path)
-        except Exception as exc:
-            logger.warning("Configured VOICEGUARD_ECAPA_WEIGHTS failed to load (%s); Branch B disabled.", exc)
-            _ecapa_model = None
-            _ecapa_checkpoint_loaded = False
+    if ecapa_weights:
+        ver_b = verify_checkpoint(ecapa_weights)
+        if not ver_b.ok:
+            logger.warning("VOICEGUARD_ECAPA_WEIGHTS rejected (%s); Branch B disabled.", ver_b.reason)
+        else:
+            try:
+                ecapa_path = Path(ecapa_weights)
+                model = ECAPATDNN(in_channels=40, channels=128, num_classes=4).to(dev)
+                state = torch.load(ecapa_path, map_location=dev, weights_only=True)
+                model.load_state_dict(state)
+                model.eval()
+                _ecapa_model = model
+                _ecapa_checkpoint_loaded = True
+                loaded_ids.append("ecapa-tdnn")
+                loaded_hashes.append(ver_b.model_hash)
+                logger.info("Branch B verified ECAPA-TDNN weights loaded from %s", ecapa_path)
+            except Exception as exc:
+                logger.warning("Configured VOICEGUARD_ECAPA_WEIGHTS failed to load (%s); Branch B disabled.", exc)
+                _ecapa_model = None
+                _ecapa_checkpoint_loaded = False
 
     if loaded_ids:
         _loaded_model_id = "+".join(loaded_ids)

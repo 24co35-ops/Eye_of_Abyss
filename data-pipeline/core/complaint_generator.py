@@ -6,7 +6,6 @@ import hashlib
 import random
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
-from uuid import uuid4
 
 from shared.schemas import CriminalActorProfile
 

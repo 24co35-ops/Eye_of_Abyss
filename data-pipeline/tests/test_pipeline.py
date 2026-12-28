@@ -2,14 +2,12 @@
 
 import csv
 import json
-import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 import networkx as nx
-import pytest
 
 from data_pipeline.core.actor_generator import generate_actor_profile, generate_actor_profiles, ARCHETYPE_CONFIGS
 from data_pipeline.core.complaint_generator import generate_complaints
