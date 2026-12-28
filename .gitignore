@@ -1,6 +1,7 @@
-# Python
+# Python & Packaging
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
 .venv/
 venv/
@@ -11,30 +12,51 @@ build/
 .mypy_cache/
 .ruff_cache/
 
-# Node
+# Coverage reports
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Node & Frontend
 node_modules/
 .next/
 out/
 .turbo/
+*.tsbuildinfo
 
-# Env
+# Environments (keep example templates)
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+!.env.production.example
 
-# Data / models
+# Data, synthetic outputs & ML checkpoints
 *.pt
 *.onnx
 *.pkl
+*.manifest.json
 data-pipeline/output/
+output/
 gwern_raw/
 
-# IDE
+# Tooling scratch & knowledge graph outputs
+.archify/
+graphify-out/
+.kilo/
+docs/*.finalize.json
+docs/*.finalize-summary.json
+docs/*.browser-check.json
+docs/*.delivery.json
+
+# IDE & Editors
 .vscode/
 .idea/
 *.swp
+*.bak
+*.tmp
 
-# Docker
+# Logs
 *.log
 
 # Hardhat
