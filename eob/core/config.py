@@ -50,7 +50,11 @@ class EOBConfig:
             seed=seed,
             officer_id=officer_id,
             chain_rpc_url=os.getenv("POLYGON_RPC_URL", "").strip() or None,
-            contract_address=os.getenv("CONTRACT_ADDRESS", "").strip() or None,
+            contract_address=(
+                os.getenv("EVIDENCE_REGISTRY_ADDRESS", "").strip()
+                or os.getenv("CONTRACT_ADDRESS", "").strip()
+                or None
+            ),
             private_key=os.getenv("ANCHOR_PRIVATE_KEY", "").strip() or os.getenv("PRIVATE_KEY", "").strip() or None,
             pinata_jwt=os.getenv("PINATA_JWT", "").strip() or None,
             alchemy_api_key=os.getenv("ALCHEMY_API_KEY", "").strip() or None,

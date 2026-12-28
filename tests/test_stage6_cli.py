@@ -233,3 +233,13 @@ def test_cli_in_process_runner_exercises_core_modules(tmp_path: Path):
     db_import = tmp_path / "imported.db"
     assert runner.invoke(eob.cli.app, ["--db", str(db_import), "bundle", "import", str(zip_path), "--json"]).exit_code == 0
 
+
+def test_eob_config_reads_evidence_registry_address_env(monkeypatch):
+    from eob.core.config import EOBConfig
+
+    monkeypatch.setenv("EVIDENCE_REGISTRY_ADDRESS", "0x" + "1" * 40)
+    monkeypatch.delenv("CONTRACT_ADDRESS", raising=False)
+    cfg = EOBConfig.from_env()
+    assert cfg.contract_address == "0x" + "1" * 40
+
+

@@ -119,8 +119,13 @@ def anchor_case(store: LocalCaseStore, case_id: str, config: EOBConfig) -> dict[
     for ev in unanchored:
         _, digest_bytes = canonical_sha256_digest(ev)
         cid = ev.get("ipfs_cid") or ""
-        nonce = w3.eth.get_transaction_count(account.address)
-        tx = contract.functions.anchor(digest_bytes, cid).build_transaction(
+        nonce = w3.eth.get_transaction_count(account.address, "pending")
+        tx = contract.functions.anchor(
+            digest_bytes,
+            str(case_id),
+            str(ev.get("module_id") or "cli"),
+            cid,
+        ).build_transaction(
             {
                 "from": account.address,
                 "nonce": nonce,
@@ -183,7 +188,7 @@ def verify_case(store: LocalCaseStore, case_id: str, config: EOBConfig) -> dict[
                 abi=EVIDENCE_REGISTRY_ABI,
             )
             _, digest_bytes = canonical_sha256_digest(ev)
-            is_anchored, ts, _submitter, _cid = contract.functions.verify(digest_bytes).call()
+            is_anchored, ts = contract.functions.verify(digest_bytes).call()
             if not (is_anchored and ts > 0):
                 raise IntegrityError(
                     f"Evidence {ev['evidence_id']} claims anchor {ev['chain_anchor']} not verified on contract."
