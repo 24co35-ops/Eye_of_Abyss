@@ -11,9 +11,7 @@ Tests:
 """
 
 import io
-import json
 import os
-import sys
 import uuid
 import wave
 import struct
@@ -131,7 +129,6 @@ def run_tests():
 
     # ── 4. ChainEye Module ────────────────────────────────────────────────────
     print("\n[Phase 4] ChainEye Crypto Forensics")
-    ce_evidence = None
     try:
         sample_wallet = "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"
         r = client.post(
@@ -140,7 +137,6 @@ def run_tests():
         )
         if r.status_code == 200:
             res = r.json()
-            ce_evidence = res.get("evidence")
             vasp = res.get("attributed_vasp", "Unknown")
             urgency = res.get("freeze_urgency", "MEDIUM")
             log_test("ChainEye: Wallet Trace & VASP Attribution", True, f"Attributed VASP: {vasp}, Urgency: {urgency}")
@@ -151,7 +147,6 @@ def run_tests():
 
     # ── 5. ShadowTrace Module ─────────────────────────────────────────────────
     print("\n[Phase 5] ShadowTrace Stylometry & Dark Web Attribution")
-    st_evidence = None
     try:
         sample_text = "Escrow release verified. Contact @phantom_trade on telegram for bulk bitcoin orders."
         r = client.post(f"{SHADOWTRACE_URL}/fingerprint", json={"text": sample_text})
@@ -165,7 +160,6 @@ def run_tests():
         r_attr = client.post(f"{SHADOWTRACE_URL}/attribute", json={"text": sample_text, "k": 3})
         if r_attr.status_code == 200:
             attr_res = r_attr.json()
-            st_evidence = attr_res.get("evidence_object")
             handle = attr_res.get("handle", "unattributed")
             conf = attr_res.get("confidence", 0.0)
             log_test("ShadowTrace: Actor Attribution", True, f"Matched: {handle}, Confidence: {conf}")

@@ -7,11 +7,11 @@ import json
 import os
 import sys
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 
 from shared.runtime_config import is_production, validate_secret
-from shared.schemas import Artifact, CaseFile, CrossModuleSignals, EvidenceObject
+
+_ROOT = Path(__file__).resolve().parents[1]
 
 # ── Owner account seeding ─────────────────────────────────────────────────────
 SEED_OWNER_EMAIL = os.getenv("SEED_OWNER_EMAIL", "owner@eyeofabyss.local")

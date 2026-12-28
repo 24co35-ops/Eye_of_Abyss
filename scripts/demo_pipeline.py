@@ -12,13 +12,10 @@ Success Metrics Workflow:
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
-import os
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -183,10 +180,10 @@ def run_demo_pipeline() -> bool:
     case.convergence = signals
     case.status = "CONVERGENCE_COMPUTED"
 
-    print(f"  [+] Timezone Alignment:   ShadowTrace (IST) == ChainEye peak (02:00-04:00 IST) -> 79% match")
-    print(f"  [+] Operational Period:   Both tracks active Jul-Aug 2026 -> 100% overlap")
-    print(f"  [+] Direct Graph Link:    Suspect wallet appears in actor referral transaction edge")
-    print(f"  [+] COMPOSITE CONVERGENCE CONFIDENCE: 81%")
+    print("  [+] Timezone Alignment:   ShadowTrace (IST) == ChainEye peak (02:00-04:00 IST) -> 79% match")
+    print("  [+] Operational Period:   Both tracks active Jul-Aug 2026 -> 100% overlap")
+    print("  [+] Direct Graph Link:    Suspect wallet appears in actor referral transaction edge")
+    print("  [+] COMPOSITE CONVERGENCE CONFIDENCE: 81%")
     print(f"  [+] Status Transition:    {case.status}")
 
     # ── STEP 6: Blockchain Anchoring on Polygon Mumbai ────────────────────────
@@ -228,14 +225,14 @@ def run_demo_pipeline() -> bool:
     # Save freeze request draft
     freeze_request_path = export_dir / "draft_freeze_request.txt"
     with open(freeze_request_path, "w", encoding="utf-8") as f:
-        f.write(f"URGENT CRYPTOCURRENCY FREEZE DIRECTIVE\n")
+        f.write("URGENT CRYPTOCURRENCY FREEZE DIRECTIVE\n")
         f.write(f"Reference: Case {case_code} / NCRP-2026-974998\n")
-        f.write(f"Target VASP: Binance Global (Compliance & Legal Operations)\n")
+        f.write("Target VASP: Binance Global (Compliance & Legal Operations)\n")
         f.write(f"Suspect Wallet Address: {suspect_wallet}\n")
-        f.write(f"Amount Involved: 4.73 BTC (~INR 2.4 Cr)\n")
-        f.write(f"Predicted Withdrawal Window: Sep 16, 02:00-04:00 UTC\n")
+        f.write("Amount Involved: 4.73 BTC (~INR 2.4 Cr)\n")
+        f.write("Predicted Withdrawal Window: Sep 16, 02:00-04:00 UTC\n")
         f.write(f"Blockchain Evidence Anchor: {anchor_hashes[1] if len(anchor_hashes) > 1 else 'UNANCHORED (simulated)'}\n")
-        f.write(f"Investigating Officer: Insp. R. Mehta, Cybercrime Cell\n")
+        f.write("Investigating Officer: Insp. R. Mehta, Cybercrime Cell\n")
 
     print(f"  [+] Case Manifest:        {case_manifest_path}")
     print(f"  [+] Draft Freeze Request: {freeze_request_path}")

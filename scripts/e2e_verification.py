@@ -10,7 +10,6 @@ Validates all 5 phases:
 
 from __future__ import annotations
 
-import base64
 import importlib
 import io
 import json
@@ -19,11 +18,11 @@ import sys
 import uuid
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parents[1]
-
 from fastapi.testclient import TestClient
 import numpy as np
 import soundfile as sf
+
+_ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_module_from_file(module_name: str, file_path: Path):
@@ -141,7 +140,7 @@ def test_e2e_pipeline():
 
     # Step B: ShadowTrace Stylometry & Threat Correlation
     # First ensure at least one actor is in the store for matching
-    fp_seed = st_client.post("/fingerprint", json={
+    st_client.post("/fingerprint", json={
         "text": "Stolen corporate credentials and database dumps. Contact d4rk_exch4nger on Telegram.",
         "actor_id": "actor-d4rk-01",
         "handle": "d4rk_exch4nger",
@@ -232,7 +231,7 @@ def test_e2e_pipeline():
     }
     attach_ce = case_client.post(f"/cases/{case_id}/evidence", json=ce_evidence, headers=headers)
     assert attach_ce.status_code in (200, 201), f"Attach CE evidence failed: {attach_ce.text}"
-    print(f"  [OK] Step 3.4b - Case Engine: Attached evidence from all 3 modules")
+    print("  [OK] Step 3.4b - Case Engine: Attached evidence from all 3 modules")
 
     # Trigger Anchoring (computes Merkle root and anchors simulated/actual Polygon tx)
     anchor_res = case_client.post(f"/cases/{case_id}/anchor", headers=headers)
@@ -243,8 +242,8 @@ def test_e2e_pipeline():
     # Case JSON Export & Freeze
     export_json = case_client.get(f"/cases/{case_id}/freeze-request?fmt=json", headers=headers)
     assert export_json.status_code == 200, f"JSON export failed: {export_json.text}"
-    export_data = export_json.json()
-    print(f"  [OK] Step 3.4d - Case Engine: JSON export/freeze-request verified")
+    _ = export_json.json()
+    print("  [OK] Step 3.4d - Case Engine: JSON export/freeze-request verified")
 
     # Case Package Export/Import (Transfer System)
     pkg_res = case_client.get(f"/cases/{case_id}/package", headers=headers)
@@ -277,12 +276,12 @@ def test_e2e_pipeline():
     # 4.3 Unauthenticated Access to Case Engine
     unauth_res = case_client.post("/cases", json=case_create_req)
     assert unauth_res.status_code == 401, f"Expected 401 for unauthenticated request, got {unauth_res.status_code}"
-    print(f"  [OK] Failure Test 4.3 - Case Engine unauthenticated access rejected (HTTP 401 Unauthorized)")
+    print("  [OK] Failure Test 4.3 - Case Engine unauthenticated access rejected (HTTP 401 Unauthorized)")
 
     # 4.4 Security Headers Validation
     sec_headers = case_health.headers
     assert "x-content-type-options" in sec_headers or "X-Content-Type-Options" in sec_headers or "x-frame-options" in sec_headers
-    print(f"  [OK] Failure Test 4.4 - Security headers verified (nosniff, frame protection)")
+    print("  [OK] Failure Test 4.4 - Security headers verified (nosniff, frame protection)")
 
     print("\n" + "=" * 70)
     print(" ALL 5 PHASES TESTED SUCCESSFULLY -- 100% PASS RATE")

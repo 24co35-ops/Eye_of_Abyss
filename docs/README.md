@@ -80,7 +80,7 @@ Data:        Elliptic · ASVspoof · WaveFake · Gwern DNM · PAN@CLEF
 DevOps:      Docker Compose · GitHub Actions · Nginx
 ```
 
-Full details: [`docs/techstack.md`](./docs/techstack.md)
+Full details: [`docs/techstack.md`](./techstack.md)
 
 ---
 
@@ -194,7 +194,7 @@ python main.py generate \
 # ./output/shared/actor_graph.graphml  → Unified actor graph
 ```
 
-Full pipeline documentation: [`data-pipeline/README.md`](./data-pipeline/README.md)
+Full pipeline documentation: [`data-pipeline/README.md`](../data-pipeline/README.md)
 
 ---
 
@@ -283,8 +283,6 @@ Production deployment requires a formal data-sharing agreement with the relevant
 
 ## License
 
-MIT License — see [LICENSE](./LICENSE)
+MIT License — see [LICENSE](../LICENSE)
 
 This project is built for academic and research purposes as part of Smart India Hackathon 2026. Production deployment for law enforcement use requires compliance review by the relevant authority.
-# Eye_of_Abyss
-# Eye_of_Abyss
