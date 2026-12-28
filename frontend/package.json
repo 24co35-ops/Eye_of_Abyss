@@ -11,13 +11,11 @@
   "dependencies": {
     "@tanstack/react-query": "^5.37.1",
     "cytoscape": "^3.29.2",
-    "ethers": "^6.12.1",
     "lucide-react": "^0.379.0",
-    "next": "14.2.3",
-    "react": "^18",
-    "react-dom": "^18",
+    "next": "^16.5.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
     "recharts": "^2.12.7",
-    "wagmi": "^2.10.3",
     "wavesurfer.js": "^7.7.11",
     "zustand": "^4.5.2"
   },
@@ -27,8 +25,8 @@
     "@types/react": "^18",
     "@types/react-dom": "^18",
     "autoprefixer": "^10.4.19",
-    "eslint": "^8",
-    "eslint-config-next": "14.2.3",
+    "eslint": "^9",
+    "eslint-config-next": "^16.5.3",
     "postcss": "^8.4.38",
     "tailwindcss": "^3.4.3",
     "typescript": "^5"

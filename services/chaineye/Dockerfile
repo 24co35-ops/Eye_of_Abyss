@@ -8,12 +8,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY services/chaineye/requirements.txt ./services/chaineye/requirements.txt
 RUN pip install --no-cache-dir -r services/chaineye/requirements.txt
-COPY pyproject.toml ./
 COPY shared ./shared
+COPY eob ./eob
 COPY eoa ./eoa
 COPY services/__init__.py ./services/__init__.py
 COPY services/chaineye ./services/chaineye
-COPY data-pipeline ./data-pipeline
-RUN pip install --no-cache-dir --no-deps -e .
+ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8003
 CMD ["uvicorn", "services.chaineye.main:app", "--host", "0.0.0.0", "--port", "8003"]
