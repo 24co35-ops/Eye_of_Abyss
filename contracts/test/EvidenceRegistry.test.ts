@@ -26,6 +26,14 @@ describe("EvidenceRegistry", function () {
     await expect(
       registry.anchor(evidenceHash, caseId, moduleId, ipfsCid)
     ).to.be.revertedWith("Already anchored");
+
+    const [, relayer] = await ethers.getSigners();
+    await registry.setRelayer(relayer.address, true);
+    expect(await registry.authorizedRelayers(relayer.address)).to.equal(true);
+    const secondHash = ethers.keccak256(ethers.toUtf8Bytes("canonical-evidence-v1-relayer"));
+    await expect(
+      registry.connect(relayer).anchor(secondHash, caseId, moduleId, ipfsCid)
+    ).to.emit(registry, "EvidenceAnchored");
   });
 });
 
