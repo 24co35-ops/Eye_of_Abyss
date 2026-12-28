@@ -64,7 +64,7 @@ from shared.plugins import (
     list_modules,
     register_module,
 )
-from shared.runtime_config import cors_origins, docs_kwargs
+from shared.runtime_config import cors_origins, docs_kwargs, validate_production_config
 from shared.schemas import (
     CreateCaseRequest,
     ModuleEvidence,
@@ -82,6 +82,7 @@ logger = setup_logger("case-engine")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_production_config("case-engine")
     logger.info("Case Engine startup complete (schema managed by Alembic).")
     yield
     logger.info("Case Engine shutting down cleanly...")

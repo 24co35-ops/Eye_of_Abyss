@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 
 _PROD = {"prod", "production"}
@@ -100,3 +101,42 @@ def require_secret(name: str, min_length: int = 16) -> str:
     """Read an environment variable secret and enforce security requirements."""
     val = os.getenv(name)
     return validate_secret(name, val, min_length=min_length, required=True)
+
+
+def validate_production_config(service_name: str = "eob") -> None:
+    """Fail fast at startup when ENVIRONMENT=production and required config is missing or weak."""
+    if not is_production():
+        return
+
+    jwt_secret = validate_secret("JWT_SECRET", os.getenv("JWT_SECRET"), min_length=32, required=True)
+    jwt_refresh = validate_secret(
+        "JWT_REFRESH_SECRET", os.getenv("JWT_REFRESH_SECRET"), min_length=32, required=True
+    )
+    if jwt_secret == jwt_refresh:
+        raise RuntimeError("JWT_REFRESH_SECRET must differ from JWT_SECRET in production")
+
+    validate_secret("INVITE_TOKEN", os.getenv("INVITE_TOKEN"), min_length=16, required=True)
+
+    redis_url = (os.getenv("REDIS_URL") or "").strip()
+    if not redis_url or not redis_url.startswith(("redis://", "rediss://")):
+        raise RuntimeError(
+            f"[{service_name}] REDIS_URL (redis:// or rediss://) is required in production"
+        )
+
+    cors_origins()
+
+    proxy_raw = (os.getenv("TRUSTED_PROXY_CIDRS") or "").strip()
+    if not proxy_raw:
+        raise RuntimeError(
+            f"[{service_name}] TRUSTED_PROXY_CIDRS must be explicitly set in production"
+        )
+    for cidr in proxy_raw.split(","):
+        item = cidr.strip()
+        if not item:
+            continue
+        try:
+            ipaddress.ip_network(item, strict=False)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"[{service_name}] Invalid TRUSTED_PROXY_CIDRS entry '{item}': {exc}"
+            ) from exc

@@ -19,9 +19,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
 try:
-    from shared.runtime_config import is_production, validate_secret
+    from shared.runtime_config import is_production, validate_production_config, validate_secret
 except ImportError:  # pragma: no cover
-    from runtime_config import is_production, validate_secret
+    from runtime_config import is_production, validate_production_config, validate_secret
 
 # ── JWT Provider (python-jose -> PyJWT -> pure Python stdlib HMAC-SHA256) ──
 try:
@@ -113,6 +113,8 @@ JWT_REFRESH_SECRET = _load_secret("JWT_REFRESH_SECRET")
 JWT_ALGORITHM      = os.getenv("JWT_ALGORITHM", "HS256")
 if JWT_ALGORITHM.upper() != "HS256":
     raise RuntimeError("JWT_ALGORITHM must be HS256")
+if is_production():
+    validate_production_config("shared.auth")
 ACCESS_EXPIRE_MIN  = 15
 REFRESH_EXPIRE_DAYS = 7
 REFRESH_COOKIE     = "refresh_token"

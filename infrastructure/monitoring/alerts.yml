@@ -1,0 +1,39 @@
+groups:
+  - name: eob-production-alerts
+    rules:
+      - alert: EOBServiceDown
+        expr: up{job="eob-services"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Eye of Abyss service down ({{ $labels.instance }})"
+          description: "Target {{ $labels.instance }} failed Prometheus scrape for more than 1 minute."
+
+      - alert: EOBElevated5xxRate
+        expr: sum by (instance) (rate(http_requests_5xx_total[5m])) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Elevated HTTP 5xx rate on {{ $labels.instance }}"
+          description: "Service {{ $labels.instance }} 5xx error rate exceeded 0.05 req/s over 5 minutes."
+
+      - alert: EOBRedisDisconnected
+        expr: redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis unreachable ({{ $labels.instance }})"
+          description: "Token revocation, rate limiting, and Celery webhook queues fail closed while Redis is down."
+
+      - alert: EOBRateLimit429Surge
+        expr: sum by (instance) (rate(http_requests_429_total[5m])) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HTTP 429 rate-limit or concurrency surge on {{ $labels.instance }}"
+          description: "429 rejection rate exceeded 0.5 req/s over 5 minutes."
+

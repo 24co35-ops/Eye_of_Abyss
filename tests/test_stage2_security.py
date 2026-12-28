@@ -164,9 +164,32 @@ async def test_case_engine_owner_protection_and_invite_single_use(monkeypatch):
         )
         assert r_demote_last.status_code == 400
 
-    # Production single-use INVITE_TOKEN check
+    # Production single-use INVITE_TOKEN check (with valid production runtime config)
     monkeypatch.setenv("ENVIRONMENT", "production")
     monkeypatch.setenv("INVITE_TOKEN", "one-time-invite-secret-token")
+    monkeypatch.setenv("REDIS_URL", "redis://:prodpass@redis:6379/0")
+    monkeypatch.setenv("JWT_SECRET", "prod-jwt-secret-key-minimum-32-chars-alpha")
+    monkeypatch.setenv("JWT_REFRESH_SECRET", "prod-refresh-secret-key-minimum-32-chars-beta")
+    monkeypatch.setenv("CORS_ORIGINS", "https://eob.example.com")
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
+
+    # Mock redis module cleanly for single-use invite NX check in unit test
+    import sys
+    import types
+
+    seen_keys: set[str] = set()
+
+    class _FakeRedis:
+        def set(self, k, v, ex=None, nx=False):
+            if nx and k in seen_keys:
+                return False
+            seen_keys.add(k)
+            return True
+
+    fake_redis_mod = types.ModuleType("redis")
+    fake_redis_mod.from_url = lambda *a, **kw: _FakeRedis()
+    monkeypatch.setitem(sys.modules, "redis", fake_redis_mod)
+
     with TestClient(app) as client:
         r_bad = client.post(
             "/auth/register",
@@ -209,4 +232,48 @@ def test_rate_limit_keys_on_user_sub_and_trusted_proxy_cidr(monkeypatch):
     # With matching trusted CIDR, X-Forwarded-For is honored
     monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
     assert rl._resolve_client_id(req_xff) == "ip:1.2.3.4"
+
+
+def test_production_startup_guards_fail_fast(monkeypatch):
+    """validate_production_config must reject missing/weak secrets, REDIS_URL, CORS_ORIGINS, or TRUSTED_PROXY_CIDRS."""
+    import pytest
+    from fastapi.testclient import TestClient
+    from services.chaineye.main import app as chaineye_app
+    from shared.runtime_config import validate_production_config
+
+    base_env = {
+        "ENVIRONMENT": "production",
+        "JWT_SECRET": "a" * 8 + "bcdefghijklmnopqrstuvwxyz0123456789",
+        "JWT_REFRESH_SECRET": "b" * 8 + "cdefghijklmnopqrstuvwxyz01234567890",
+        "INVITE_TOKEN": "strong-invite-token-value-1234",
+        "REDIS_URL": "redis://:secret@redis:6379/0",
+        "CORS_ORIGINS": "https://eob.example.com",
+        "TRUSTED_PROXY_CIDRS": "10.0.0.0/8",
+    }
+    for k, v in base_env.items():
+        monkeypatch.setenv(k, v)
+
+    validate_production_config("test-service")
+
+    for bad_key, bad_val in [
+        ("REDIS_URL", ""),
+        ("JWT_SECRET", "changeme"),
+        ("JWT_REFRESH_SECRET", base_env["JWT_SECRET"]),
+        ("INVITE_TOKEN", ""),
+        ("CORS_ORIGINS", "*"),
+        ("TRUSTED_PROXY_CIDRS", ""),
+        ("TRUSTED_PROXY_CIDRS", "not-a-cidr"),
+    ]:
+        for k, v in base_env.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.setenv(bad_key, bad_val)
+        with pytest.raises(RuntimeError):
+            validate_production_config("test-service")
+
+    for k, v in base_env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("REDIS_URL", "")
+    with pytest.raises(RuntimeError, match="REDIS_URL"):
+        with TestClient(chaineye_app):
+            pass
 

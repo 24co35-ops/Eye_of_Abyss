@@ -52,7 +52,7 @@ from shared.middleware import (
 )
 from shared.observability import ServiceMetrics
 from shared.provenance import Provenance
-from shared.runtime_config import cors_origins, docs_kwargs
+from shared.runtime_config import cors_origins, docs_kwargs, validate_production_config
 from shared.schemas import Artifact, EvidenceObject
 
 try:
@@ -128,6 +128,7 @@ def _release_slot(user_sub: str) -> None:
 
 @asynccontextmanager
 async def _lifespan(app):
+    validate_production_config("voiceguard")
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(None, load_models)
     if HAS_S3:

@@ -61,7 +61,7 @@ from shared.middleware import (
 )
 from shared.observability import ServiceMetrics
 from shared.provenance import Provenance
-from shared.runtime_config import cors_origins, docs_kwargs
+from shared.runtime_config import cors_origins, docs_kwargs, validate_production_config
 from shared.schemas import Artifact, CriminalActorProfile, EvidenceObject
 
 logger = setup_logger("shadowtrace")
@@ -71,7 +71,8 @@ logger = setup_logger("shadowtrace")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Load synthetic actor corpus and initialize stylometry models on startup."""
+    """Validate production config, load actor corpus, and initialize stylometry."""
+    validate_production_config("shadowtrace")
     try:
         count = load_synthetic_corpus(30)
         logger.info("ShadowTrace initialized with %d actor profiles.", count)

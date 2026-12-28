@@ -17,6 +17,7 @@ import asyncio
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
@@ -60,15 +61,22 @@ from shared.middleware import (
 )
 from shared.observability import ServiceMetrics
 from shared.provenance import Provenance
-from shared.runtime_config import cors_origins, docs_kwargs
+from shared.runtime_config import cors_origins, docs_kwargs, validate_production_config
 from shared.schemas import Artifact, EvidenceObject
 
 logger = setup_logger("chaineye")
+
+@asynccontextmanager
+async def _lifespan(app):
+    validate_production_config("chaineye")
+    yield
+
 
 app = FastAPI(
     title="ChainEye Forensics Service",
     version="1.0.0",
     description="Cryptocurrency transaction tracking, GNN entity attribution, and withdrawal prediction",
+    lifespan=_lifespan,
     **docs_kwargs(),
 )
 
